@@ -5,18 +5,10 @@ import type {
   BgpPrefix,
   BgpUpdateMessage,
   AsPathAttribute,
-  CommunitiesAttribute,
-  ExtendedCommunitiesAttribute,
-  LargeCommunitiesAttribute,
   NextHopAttribute,
-  MedAttribute,
-  LocalPrefAttribute,
-  OriginAttribute,
   MpReachNlriAttribute,
-  MpUnreachNlriAttribute,
 } from '../bgp/types'
 import type { EvpnRoute } from '../bgp/evpn'
-import type { ExtendedCommunity } from '../bgp/extended-communities'
 import { formatExtendedCommunity } from '../bgp/extended-communities'
 import { compilePrefixQuery, contains, formatPrefix, parsePrefix } from '../net/prefix'
 import { getMessages, type Locale } from '../../i18n/locale'
@@ -793,26 +785,64 @@ function bidirectional(value: FilterValue, operator: MatchOperator): Expression 
 
 export function evaluate(expr: Expression | null, packet: BgpPacket): boolean {
   if (expr === null) return true
+  return compiled(expr)(packet)
+}
 
+type PacketTest = (packet: BgpPacket) => boolean
+
+/**
+ * Each expression as a function of the packet, made once per expression.
+ *
+ * The evaluator used to walk the tree for every packet, and every comparison
+ * re-read its query on the way: field aliases resolved, the value lowercased
+ * or turned into a number, an address query parsed into a prefix — and the
+ * field's values gathered into fresh arrays (every route, every AS of the
+ * path) just to be searched. On a capture of millions of packets that was
+ * most of a filter's time, and none of it depends on the packet. Compiled,
+ * the query is read once and each packet only pays for the search.
+ *
+ * Keyed by the expression object, which is the parsed query's for as long
+ * as it is applied. The rules are the tree walker's, field by field;
+ * tests/lib/filter holds them.
+ */
+const compiledExpressions = new WeakMap<Expression, PacketTest>()
+function compiled(expr: Expression): PacketTest {
+  let test = compiledExpressions.get(expr)
+  if (!test) {
+    test = compile(expr)
+    compiledExpressions.set(expr, test)
+  }
+  return test
+}
+
+function compile(expr: Expression): PacketTest {
   switch (expr.type) {
-    case 'and':
-      return evaluate(expr.left, packet) && evaluate(expr.right, packet)
-    case 'or':
-      return evaluate(expr.left, packet) || evaluate(expr.right, packet)
-    case 'not':
-      return !evaluate(expr.expr, packet)
+    case 'and': {
+      const left = compiled(expr.left)
+      const right = compiled(expr.right)
+      return (packet) => left(packet) && right(packet)
+    }
+    case 'or': {
+      const left = compiled(expr.left)
+      const right = compiled(expr.right)
+      return (packet) => left(packet) || right(packet)
+    }
+    case 'not': {
+      const inner = compiled(expr.expr)
+      return (packet) => !inner(packet)
+    }
     case 'comparison':
-      return evaluateComparison(expr, packet)
+      return compileComparison(expr)
   }
 }
 
-function evaluateComparison(expr: Comparison, packet: BgpPacket): boolean {
+function compileComparison(expr: Comparison): PacketTest {
   const { operator, value } = expr
   // Normalize field name to handle aliases
   const field = normalizeFieldName(expr.field)
 
   if (isOrderedOperator(operator)) {
-    return evaluateOrderedComparison(field, operator, value, packet)
+    return compileOrderedComparison(field, operator, value)
   }
 
   // `!=` and `not contains` are the complement of `=` and `contains`, as in
@@ -822,264 +852,398 @@ function evaluateComparison(expr: Comparison, packet: BgpPacket): boolean {
   // and only UPDATEs — so a filter and its negation together did not cover the
   // capture. The SQL backend that used to answer large captures already read
   // it this way, which made the answer depend on the capture's size.
-  if (operator === '!=') return !evaluateMatch(field, '=', value, packet)
-  if (operator === 'not contains') return !evaluateMatch(field, 'contains', value, packet)
-  return evaluateMatch(field, operator, value, packet)
+  if (operator === '!=') {
+    const match = compileMatch(field, '=', value)
+    return (packet) => !match(packet)
+  }
+  if (operator === 'not contains') {
+    const match = compileMatch(field, 'contains', value)
+    return (packet) => !match(packet)
+  }
+  return compileMatch(field, operator, value)
 }
 
-/** A `=` or `contains` comparison; the negated operators are its complement. */
-function evaluateMatch(field: string, operator: '=' | 'contains', value: FilterValue, packet: BgpPacket): boolean {
-  switch (field) {
-    case 'type':
-      // Match if any message matches the type
-      return packet.messages.some((msg) => matchString(msg.type, operator, value))
+type PositiveOperator = '=' | 'contains'
+type StringTest = (text: string) => boolean
+type NumberTest = (n: number) => boolean
 
-    case 'src_ip':
-      return matchIpAddress(packet.srcIp, operator, value)
+/** `matchString` for one query: compares lowercased, exactly or by substring. */
+function stringTest(operator: PositiveOperator, value: FilterValue): StringTest {
+  const query = String(value).toLowerCase()
+  return operator === '='
+    ? (text) => text.toLowerCase() === query
+    : (text) => text.toLowerCase().includes(query)
+}
 
-    case 'dst_ip':
-      return matchIpAddress(packet.dstIp, operator, value)
+/**
+ * `matchNumber` for one query: a number is compared as a number, for
+ * `contains` too; anything else as text against the number's digits.
+ */
+function numberTest(operator: PositiveOperator, value: FilterValue): NumberTest {
+  if (typeof value === 'number') return (n) => n === value
+  const query = String(value)
+  return operator === '='
+    ? (n) => String(n) === query
+    : (n) => String(n).includes(query)
+}
 
-    case 'src_port':
-      return matchNumber(packet.srcPort, operator, value)
-
-    case 'dst_port':
-      return matchNumber(packet.dstPort, operator, value)
-
-    case 'frame':
-      return matchNumber(packet.frameIndex, operator, value)
-
-    case 'router_id':
-      for (const msg of packet.messages) {
-        if (msg.type !== 'OPEN') continue
-        if (matchString((msg as BgpOpenMessage).bgpIdentifier, operator, value)) return true
-      }
-      return false
-
-    case 'capability':
-      for (const msg of packet.messages) {
-        if (msg.type !== 'OPEN') continue
-        const caps = (msg as BgpOpenMessage).capabilities.map((c) => c.name)
-        if (matchStringArray(caps, operator, value)) return true
-      }
-      return false
-
-    case 'src_as':
-      for (const msg of packet.messages) {
-        if (msg.type !== 'OPEN') continue
-        const openMsg = msg as BgpOpenMessage
-        const asNum = openMsg.fourByteAs ?? openMsg.myAs
-        if (matchNumber(asNum, operator, value)) return true
-      }
-      return false
-
-    case 'asn':
-      for (const msg of packet.messages) {
-        if (msg.type !== 'UPDATE') continue
-        const aspath = getAsPath(msg as BgpUpdateMessage)
-        if (matchNumberArray(aspath, operator, value)) return true
-      }
-      return false
-
-    case 'origin':
-      for (const msg of packet.messages) {
-        if (msg.type !== 'UPDATE') continue
-        const origin = getOrigin(msg as BgpUpdateMessage)
-        if (origin && matchString(origin, operator, value)) return true
-      }
-      return false
-
-    case 'med':
-      for (const msg of packet.messages) {
-        if (msg.type !== 'UPDATE') continue
-        const med = getMed(msg as BgpUpdateMessage)
-        if (med !== null && matchNumber(med, operator, value)) return true
-      }
-      return false
-
-    case 'local_pref':
-      for (const msg of packet.messages) {
-        if (msg.type !== 'UPDATE') continue
-        const localPref = getLocalPref(msg as BgpUpdateMessage)
-        if (localPref !== null && matchNumber(localPref, operator, value)) return true
-      }
-      return false
-
-    case 'next_hop':
-      for (const msg of packet.messages) {
-        if (msg.type !== 'UPDATE') continue
-        const nexthop = getNextHop(msg as BgpUpdateMessage)
-        if (nexthop && matchString(nexthop, operator, value)) return true
-      }
-      return false
-
-    case 'community':
-      // Handle both standard and large communities
-      for (const msg of packet.messages) {
-        if (msg.type !== 'UPDATE') continue
-        const communities = getCommunities(msg as BgpUpdateMessage)
-        const largeCommunities = getLargeCommunities(msg as BgpUpdateMessage)
-        if (matchStringArray([...communities, ...largeCommunities], operator, value)) return true
-      }
-      return false
-
-    case 'rt':
-      for (const msg of packet.messages) {
-        if (msg.type !== 'UPDATE') continue
-        const targets = getExtendedCommunities(msg as BgpUpdateMessage)
-          .filter((c) => c.kind === 'Route Target')
-          .map((c) => c.value)
-        if (matchStringArray(targets, operator, value)) return true
-      }
-      return false
-
-    case 'ext_community':
-      for (const msg of packet.messages) {
-        if (msg.type !== 'UPDATE') continue
-        const formatted = getExtendedCommunities(msg as BgpUpdateMessage).map(
-          formatExtendedCommunity
-        )
-        if (matchStringArray(formatted, operator, value)) return true
-      }
-      return false
-
-    // The EVPN fields look at announced and withdrawn routes alike: following a
-    // MAC through a move means seeing the withdrawal as much as the new route.
-    case 'mac':
-      for (const route of evpnRoutes(packet)) {
-        if (route.macAddress && matchString(route.macAddress, operator, value)) return true
-      }
-      return false
-
-    case 'rd':
-      for (const route of evpnRoutes(packet)) {
-        if (matchString(route.rd, operator, value)) return true
-      }
-      return false
-
-    case 'vni':
-      for (const route of evpnRoutes(packet)) {
-        if (route.label !== undefined && matchNumber(route.label, operator, value)) return true
-        if (route.label2 !== undefined && matchNumber(route.label2, operator, value)) return true
-      }
-      return false
-
-    case 'evpn_type':
-      for (const route of evpnRoutes(packet)) {
-        if (matchNumber(route.routeType, operator, value)) return true
-      }
-      return false
-
-    case 'prefix':
-      // Match both announced (NLRI) and withdrawn prefixes
-      for (const msg of packet.messages) {
-        if (msg.type !== 'UPDATE') continue
-        const update = msg as BgpUpdateMessage
-        const nlriPrefixes = getNlriPrefixes(update)
-        const withdrawnPrefixes = getWithdrawnPrefixes(update)
-        const allPrefixes = [...nlriPrefixes, ...withdrawnPrefixes]
-        if (matchPrefixes(allPrefixes, operator, value)) return true
-      }
-      return false
-
-    case 'nlri':
-      for (const msg of packet.messages) {
-        if (msg.type !== 'UPDATE') continue
-        if (matchPrefixes(getNlriPrefixes(msg as BgpUpdateMessage), operator, value)) return true
-      }
-      return false
-
-    case 'withdrawn':
-      for (const msg of packet.messages) {
-        if (msg.type !== 'UPDATE') continue
-        const withdrawnPrefixes = getWithdrawnPrefixes(msg as BgpUpdateMessage)
-        if (matchPrefixes(withdrawnPrefixes, operator, value)) return true
-      }
-      return false
-
-    default:
-      return false
+/**
+ * An address field, honouring CIDR on the right-hand side.
+ *
+ * `src_ip = 10.0.0.0/8` asks whether the address falls inside that block, which
+ * is what the same expression means once it reaches DuckDB. A plain address is
+ * still a plain string comparison. A capture has few addresses and each packet
+ * repeats one of them, so each address's answer is remembered.
+ */
+function ipTest(operator: PositiveOperator, value: FilterValue): StringTest {
+  const query = parsePrefix(String(value))
+  if (!query?.hasMask) return stringTest(operator, value)
+  const answers = new Map<string, boolean>()
+  return (text) => {
+    let inside = answers.get(text)
+    if (inside === undefined) {
+      const address = parsePrefix(text)
+      inside = address !== null && contains(query, address)
+      if (answers.size >= MAX_REMEMBERED) answers.clear()
+      answers.set(text, inside)
+    }
+    return inside
   }
 }
 
 /**
- * Evaluates `<`, `<=`, `>`, `>=`, which only apply to the integer fields.
+ * Announced or withdrawn routes against a prefix search.
+ *
+ * Same question the route analysis screen asks: a query with a mask selects the
+ * routes inside it, a bare address selects the routes that cover it. Text that
+ * is not an address at all stays a substring search over `prefix/length`.
+ */
+function prefixTest(operator: PositiveOperator, value: FilterValue): (route: BgpPrefix) => boolean {
+  const query = parsePrefix(String(value))
+  if (query) return compilePrefixQuery(query)
+  const text = stringTest(operator, value)
+  return (route) => text(formatPrefix(route))
+}
+
+/** The first attribute of `type` in an UPDATE, as the decoder parsed it. */
+function attributeOf<T extends NonNullable<BgpPathAttribute['parsed']>['type']>(
+  msg: BgpUpdateMessage,
+  type: T
+): Extract<NonNullable<BgpPathAttribute['parsed']>, { type: T }> | null {
+  for (const attr of msg.pathAttributes) {
+    if (attr.parsed?.type === type) return attr.parsed as Extract<NonNullable<BgpPathAttribute['parsed']>, { type: T }>
+  }
+  return null
+}
+
+/** Whether any announced route of the UPDATE — NLRI, then MP_REACH_NLRI — passes. */
+function someAnnounced(msg: BgpUpdateMessage, test: (route: BgpPrefix) => boolean): boolean {
+  for (const route of msg.nlri) if (test(route)) return true
+  const mp = attributeOf(msg, 'MP_REACH_NLRI')
+  if (mp) for (const route of mp.nlri) if (test(route)) return true
+  return false
+}
+
+/** Whether any withdrawn route of the UPDATE — withdrawn, then MP_UNREACH_NLRI — passes. */
+function someWithdrawn(msg: BgpUpdateMessage, test: (route: BgpPrefix) => boolean): boolean {
+  for (const route of msg.withdrawnRoutes) if (test(route)) return true
+  const mp = attributeOf(msg, 'MP_UNREACH_NLRI')
+  if (mp) for (const route of mp.withdrawnRoutes) if (test(route)) return true
+  return false
+}
+
+/** Whether any UPDATE of the packet passes. */
+function someUpdate(packet: BgpPacket, test: (msg: BgpUpdateMessage) => boolean): boolean {
+  for (const msg of packet.messages) {
+    if (msg.type === 'UPDATE' && test(msg as BgpUpdateMessage)) return true
+  }
+  return false
+}
+
+/** Whether any OPEN of the packet passes. */
+function someOpen(packet: BgpPacket, test: (msg: BgpOpenMessage) => boolean): boolean {
+  for (const msg of packet.messages) {
+    if (msg.type === 'OPEN' && test(msg as BgpOpenMessage)) return true
+  }
+  return false
+}
+
+/**
+ * Whether any EVPN route of the packet, announced or withdrawn, passes.
+ *
+ * A MAC move is a withdrawal from one leaf and an advertisement from another,
+ * so a filter that only saw announcements would show half of it.
+ */
+function someEvpn(packet: BgpPacket, test: (route: EvpnRoute) => boolean): boolean {
+  const onRoute = (prefix: BgpPrefix) => prefix.evpn !== undefined && test(prefix.evpn)
+  return someUpdate(packet, (msg) => someAnnounced(msg, onRoute) || someWithdrawn(msg, onRoute))
+}
+
+/** Whether any AS of the path passes. */
+function someAs(path: AsPathAttribute, test: NumberTest): boolean {
+  for (const segment of path.segments) {
+    for (const asn of segment.asNumbers) if (test(asn)) return true
+  }
+  return false
+}
+
+/** `matchNumberArray` for one query, over an UPDATE's AS_PATH. */
+function asPathTest(operator: PositiveOperator, value: FilterValue): (msg: BgpUpdateMessage) => boolean {
+  // A quoted numeric value ("65001") is equivalent to the bare number
+  const query = coerceNumericValue(value)
+  if (typeof query === 'number') {
+    // For aspath, "=" with single value means the path contains this AS
+    const isQuery: NumberTest = (asn) => asn === query
+    return (msg) => {
+      const path = attributeOf(msg, 'AS_PATH')
+      return path !== null && someAs(path, isQuery)
+    }
+  }
+  // Query is an array of numbers: `=` is the exact sequence, `contains` a run in it
+  if (Array.isArray(query) && query.every((v) => typeof v === 'number')) {
+    const nums = query as number[]
+    return (msg) => {
+      const asPath = getAsPath(msg)
+      return operator === '=' ? arraysEqual(asPath, nums) : containsSubsequence(asPath, nums)
+    }
+  }
+  return () => false
+}
+
+/** A `=` or `contains` comparison; the negated operators are its complement. */
+function compileMatch(field: string, operator: PositiveOperator, value: FilterValue): PacketTest {
+  switch (field) {
+    case 'type': {
+      // Match if any message matches the type
+      const test = stringTest(operator, value)
+      return (packet) => packet.messages.some((msg) => test(msg.type))
+    }
+
+    case 'src_ip': {
+      const test = ipTest(operator, value)
+      return (packet) => test(packet.srcIp)
+    }
+
+    case 'dst_ip': {
+      const test = ipTest(operator, value)
+      return (packet) => test(packet.dstIp)
+    }
+
+    case 'src_port': {
+      const test = numberTest(operator, value)
+      return (packet) => test(packet.srcPort)
+    }
+
+    case 'dst_port': {
+      const test = numberTest(operator, value)
+      return (packet) => test(packet.dstPort)
+    }
+
+    case 'frame': {
+      const test = numberTest(operator, value)
+      return (packet) => test(packet.frameIndex)
+    }
+
+    case 'router_id': {
+      const test = stringTest(operator, value)
+      return (packet) => someOpen(packet, (msg) => test(msg.bgpIdentifier))
+    }
+
+    case 'capability': {
+      const test = stringTest(operator, value)
+      return (packet) => someOpen(packet, (msg) => msg.capabilities.some((c) => test(c.name)))
+    }
+
+    case 'src_as': {
+      const test = numberTest(operator, value)
+      return (packet) => someOpen(packet, (msg) => test(msg.fourByteAs ?? msg.myAs))
+    }
+
+    case 'asn': {
+      const test = asPathTest(operator, value)
+      return (packet) => someUpdate(packet, test)
+    }
+
+    case 'origin': {
+      const test = stringTest(operator, value)
+      return (packet) =>
+        someUpdate(packet, (msg) => {
+          const origin = attributeOf(msg, 'ORIGIN')?.value
+          return !!origin && test(origin)
+        })
+    }
+
+    case 'med': {
+      const test = numberTest(operator, value)
+      return (packet) =>
+        someUpdate(packet, (msg) => {
+          const med = attributeOf(msg, 'MULTI_EXIT_DISC')
+          return med !== null && test(med.value)
+        })
+    }
+
+    case 'local_pref': {
+      const test = numberTest(operator, value)
+      return (packet) =>
+        someUpdate(packet, (msg) => {
+          const localPref = attributeOf(msg, 'LOCAL_PREF')
+          return localPref !== null && test(localPref.value)
+        })
+    }
+
+    case 'next_hop': {
+      const test = stringTest(operator, value)
+      return (packet) =>
+        someUpdate(packet, (msg) => {
+          const nexthop = getNextHop(msg)
+          return !!nexthop && test(nexthop)
+        })
+    }
+
+    case 'community': {
+      // Handle both standard and large communities
+      const test = stringTest(operator, value)
+      return (packet) =>
+        someUpdate(packet, (msg) => {
+          const communities = attributeOf(msg, 'COMMUNITIES')
+          if (communities && communities.communities.some(test)) return true
+          const large = attributeOf(msg, 'LARGE_COMMUNITIES')
+          return (
+            large !== null &&
+            large.communities.some((c) => test(`${c.globalAdmin}:${c.localData1}:${c.localData2}`))
+          )
+        })
+    }
+
+    case 'rt': {
+      const test = stringTest(operator, value)
+      return (packet) =>
+        someUpdate(packet, (msg) => {
+          const ext = attributeOf(msg, 'EXTENDED_COMMUNITIES')
+          return ext !== null && ext.communities.some((c) => c.kind === 'Route Target' && test(c.value))
+        })
+    }
+
+    case 'ext_community': {
+      const test = stringTest(operator, value)
+      return (packet) =>
+        someUpdate(packet, (msg) => {
+          const ext = attributeOf(msg, 'EXTENDED_COMMUNITIES')
+          return ext !== null && ext.communities.some((c) => test(formatExtendedCommunity(c)))
+        })
+    }
+
+    // The EVPN fields look at announced and withdrawn routes alike: following a
+    // MAC through a move means seeing the withdrawal as much as the new route.
+    case 'mac': {
+      const test = stringTest(operator, value)
+      return (packet) => someEvpn(packet, (route) => !!route.macAddress && test(route.macAddress))
+    }
+
+    case 'rd': {
+      const test = stringTest(operator, value)
+      return (packet) => someEvpn(packet, (route) => test(route.rd))
+    }
+
+    case 'vni': {
+      const test = numberTest(operator, value)
+      return (packet) =>
+        someEvpn(
+          packet,
+          (route) =>
+            (route.label !== undefined && test(route.label)) || (route.label2 !== undefined && test(route.label2))
+        )
+    }
+
+    case 'evpn_type': {
+      const test = numberTest(operator, value)
+      return (packet) => someEvpn(packet, (route) => test(route.routeType))
+    }
+
+    case 'prefix': {
+      // Match both announced (NLRI) and withdrawn prefixes
+      const test = prefixTest(operator, value)
+      return (packet) => someUpdate(packet, (msg) => someAnnounced(msg, test) || someWithdrawn(msg, test))
+    }
+
+    case 'nlri': {
+      const test = prefixTest(operator, value)
+      return (packet) => someUpdate(packet, (msg) => someAnnounced(msg, test))
+    }
+
+    case 'withdrawn': {
+      const test = prefixTest(operator, value)
+      return (packet) => someUpdate(packet, (msg) => someWithdrawn(msg, test))
+    }
+
+    default:
+      return () => false
+  }
+}
+
+/**
+ * Compiles `<`, `<=`, `>`, `>=`, which only apply to the integer fields.
  *
  * Kept apart from the equality path so the field-by-field matchers keep their
  * equality shape.
  */
-function evaluateOrderedComparison(
-  field: string,
-  operator: OrderedOperator,
-  value: FilterValue,
-  packet: BgpPacket
-): boolean {
+function compileOrderedComparison(field: string, operator: OrderedOperator, value: FilterValue): PacketTest {
   const query = coerceNumericValue(value)
-  if (typeof query !== 'number') return false
+  if (typeof query !== 'number') return () => false
+  const test: NumberTest = (n) => compareOrdered(n, operator, query)
 
   switch (field) {
     case 'src_port':
-      return compareOrdered(packet.srcPort, operator, query)
+      return (packet) => test(packet.srcPort)
 
     case 'dst_port':
-      return compareOrdered(packet.dstPort, operator, query)
+      return (packet) => test(packet.dstPort)
 
     case 'frame':
-      return compareOrdered(packet.frameIndex, operator, query)
+      return (packet) => test(packet.frameIndex)
 
     case 'src_as':
-      for (const msg of packet.messages) {
-        if (msg.type !== 'OPEN') continue
-        const openMsg = msg as BgpOpenMessage
-        const asNum = openMsg.fourByteAs ?? openMsg.myAs
-        if (compareOrdered(asNum, operator, query)) return true
-      }
-      return false
+      return (packet) => someOpen(packet, (msg) => test(msg.fourByteAs ?? msg.myAs))
 
     case 'asn':
       // Any AS in the path satisfying the comparison selects the packet, the
       // same question the EXISTS subquery asks in SQL.
-      for (const msg of packet.messages) {
-        if (msg.type !== 'UPDATE') continue
-        const aspath = getAsPath(msg as BgpUpdateMessage)
-        if (aspath.some((asNum) => compareOrdered(asNum, operator, query))) return true
-      }
-      return false
+      return (packet) =>
+        someUpdate(packet, (msg) => {
+          const path = attributeOf(msg, 'AS_PATH')
+          return path !== null && someAs(path, test)
+        })
 
     // Absent is not zero and not a match: an UPDATE with no MED must not be
     // swept in by `med < 100`, which would otherwise select most of an eBGP
     // capture.
     case 'med':
-      for (const msg of packet.messages) {
-        if (msg.type !== 'UPDATE') continue
-        const med = getMed(msg as BgpUpdateMessage)
-        if (med !== null && compareOrdered(med, operator, query)) return true
-      }
-      return false
+      return (packet) =>
+        someUpdate(packet, (msg) => {
+          const med = attributeOf(msg, 'MULTI_EXIT_DISC')
+          return med !== null && test(med.value)
+        })
 
     case 'local_pref':
-      for (const msg of packet.messages) {
-        if (msg.type !== 'UPDATE') continue
-        const localPref = getLocalPref(msg as BgpUpdateMessage)
-        if (localPref !== null && compareOrdered(localPref, operator, query)) return true
-      }
-      return false
+      return (packet) =>
+        someUpdate(packet, (msg) => {
+          const localPref = attributeOf(msg, 'LOCAL_PREF')
+          return localPref !== null && test(localPref.value)
+        })
 
     case 'vni':
-      for (const route of evpnRoutes(packet)) {
-        if (route.label !== undefined && compareOrdered(route.label, operator, query)) return true
-        if (route.label2 !== undefined && compareOrdered(route.label2, operator, query)) return true
-      }
-      return false
+      return (packet) =>
+        someEvpn(
+          packet,
+          (route) =>
+            (route.label !== undefined && test(route.label)) || (route.label2 !== undefined && test(route.label2))
+        )
 
     case 'evpn_type':
-      for (const route of evpnRoutes(packet)) {
-        if (compareOrdered(route.routeType, operator, query)) return true
-      }
-      return false
+      return (packet) => someEvpn(packet, (route) => test(route.routeType))
 
     default:
-      return false
+      return () => false
   }
 }
 
@@ -1101,244 +1265,28 @@ function compareOrdered(fieldValue: number, operator: OrderedOperator, query: nu
 // =============================================================================
 
 function getAsPath(msg: BgpUpdateMessage): number[] {
-  const attr = msg.pathAttributes.find((a) => a.parsed?.type === 'AS_PATH')
-  if (!attr?.parsed || attr.parsed.type !== 'AS_PATH') return []
-  const asPathAttr = attr.parsed as AsPathAttribute
-  // Flatten all segments into a single array
-  return asPathAttr.segments.flatMap((seg) => seg.asNumbers)
-}
-
-function getOrigin(msg: BgpUpdateMessage): string | null {
-  const attr = msg.pathAttributes.find((a) => a.parsed?.type === 'ORIGIN')
-  if (!attr?.parsed || attr.parsed.type !== 'ORIGIN') return null
-  return (attr.parsed as OriginAttribute).value
-}
-
-/**
- * MED and LOCAL_PREF, as numbers or absent.
- *
- * Absent is not zero. `med = 0` has to match only the UPDATEs that carried a
- * MED of zero, and `med > 100` must not sweep in every route that had no MED at
- * all — which is most of them on an eBGP session.
- */
-function getMed(msg: BgpUpdateMessage): number | null {
-  const attr = msg.pathAttributes.find((a) => a.parsed?.type === 'MULTI_EXIT_DISC')
-  if (!attr?.parsed || attr.parsed.type !== 'MULTI_EXIT_DISC') return null
-  return (attr.parsed as MedAttribute).value
-}
-
-function getLocalPref(msg: BgpUpdateMessage): number | null {
-  const attr = msg.pathAttributes.find((a) => a.parsed?.type === 'LOCAL_PREF')
-  if (!attr?.parsed || attr.parsed.type !== 'LOCAL_PREF') return null
-  return (attr.parsed as LocalPrefAttribute).value
+  const path = attributeOf(msg, 'AS_PATH')
+  if (!path) return []
+  if (path.segments.length === 1) return path.segments[0].asNumbers
+  const out: number[] = []
+  for (const seg of path.segments) {
+    for (const asn of seg.asNumbers) out.push(asn)
+  }
+  return out
 }
 
 function getNextHop(msg: BgpUpdateMessage): string | null {
-  // Check NEXT_HOP attribute first
-  const nhAttr = msg.pathAttributes.find((a) => a.parsed?.type === 'NEXT_HOP')
-  if (nhAttr?.parsed && nhAttr.parsed.type === 'NEXT_HOP') {
-    return (nhAttr.parsed as NextHopAttribute).address
-  }
-  // Check MP_REACH_NLRI for IPv6
-  const mpAttr = msg.pathAttributes.find((a) => a.parsed?.type === 'MP_REACH_NLRI')
-  if (mpAttr?.parsed && mpAttr.parsed.type === 'MP_REACH_NLRI') {
-    return (mpAttr.parsed as MpReachNlriAttribute).nextHop
-  }
-  return null
-}
-
-function getCommunities(msg: BgpUpdateMessage): string[] {
-  const attr = msg.pathAttributes.find((a) => a.parsed?.type === 'COMMUNITIES')
-  if (!attr?.parsed || attr.parsed.type !== 'COMMUNITIES') return []
-  return (attr.parsed as CommunitiesAttribute).communities
-}
-
-function getLargeCommunities(msg: BgpUpdateMessage): string[] {
-  const attr = msg.pathAttributes.find((a) => a.parsed?.type === 'LARGE_COMMUNITIES')
-  if (!attr?.parsed || attr.parsed.type !== 'LARGE_COMMUNITIES') return []
-  return (attr.parsed as LargeCommunitiesAttribute).communities.map(
-    (c) => `${c.globalAdmin}:${c.localData1}:${c.localData2}`
-  )
-}
-
-function getExtendedCommunities(msg: BgpUpdateMessage): ExtendedCommunity[] {
-  const attr = msg.pathAttributes.find((a) => a.parsed?.type === 'EXTENDED_COMMUNITIES')
-  if (!attr?.parsed || attr.parsed.type !== 'EXTENDED_COMMUNITIES') return []
-  return (attr.parsed as ExtendedCommunitiesAttribute).communities
-}
-
-/**
- * Every EVPN route in the packet, announced and withdrawn together.
- *
- * A MAC move is a withdrawal from one leaf and an advertisement from another,
- * so a filter that only saw announcements would show half of it.
- */
-function evpnRoutes(packet: BgpPacket): EvpnRoute[] {
-  const routes: EvpnRoute[] = []
-  for (const msg of packet.messages) {
-    if (msg.type !== 'UPDATE') continue
-    const update = msg as BgpUpdateMessage
-    for (const prefix of [...getNlriPrefixes(update), ...getWithdrawnPrefixes(update)]) {
-      if (prefix.evpn) routes.push(prefix.evpn)
+  // Check NEXT_HOP attribute first, then MP_REACH_NLRI for IPv6
+  let mpNextHop: string | null = null
+  for (const attr of msg.pathAttributes) {
+    const parsed = attr.parsed
+    if (!parsed) continue
+    if (parsed.type === 'NEXT_HOP') return (parsed as NextHopAttribute).address
+    if (parsed.type === 'MP_REACH_NLRI' && mpNextHop === null) {
+      mpNextHop = (parsed as MpReachNlriAttribute).nextHop
     }
   }
-  return routes
-}
-
-function getNlriPrefixes(msg: BgpUpdateMessage): BgpPrefix[] {
-  const prefixes: BgpPrefix[] = [...msg.nlri]
-  // MP_REACH_NLRI for IPv6
-  const mpAttr = msg.pathAttributes.find((a) => a.parsed?.type === 'MP_REACH_NLRI')
-  if (mpAttr?.parsed && mpAttr.parsed.type === 'MP_REACH_NLRI') {
-    prefixes.push(...(mpAttr.parsed as MpReachNlriAttribute).nlri)
-  }
-  return prefixes
-}
-
-function getWithdrawnPrefixes(msg: BgpUpdateMessage): BgpPrefix[] {
-  const prefixes: BgpPrefix[] = [...msg.withdrawnRoutes]
-  // MP_UNREACH_NLRI for IPv6
-  const mpAttr = msg.pathAttributes.find((a) => a.parsed?.type === 'MP_UNREACH_NLRI')
-  if (mpAttr?.parsed && mpAttr.parsed.type === 'MP_UNREACH_NLRI') {
-    prefixes.push(...(mpAttr.parsed as MpUnreachNlriAttribute).withdrawnRoutes)
-  }
-  return prefixes
-}
-
-// =============================================================================
-// Matching functions
-// =============================================================================
-
-/**
- * Matches an IP address field, honouring CIDR on the right-hand side.
- *
- * `src_ip = 10.0.0.0/8` asks whether the address falls inside that block, which
- * is what the same expression means once it reaches DuckDB. A plain address is
- * still a plain string comparison.
- */
-function matchIpAddress(fieldValue: string, operator: MatchOperator, queryValue: FilterValue): boolean {
-  const query = parsePrefix(String(queryValue))
-  if (!query?.hasMask) return matchString(fieldValue, operator, queryValue)
-
-  const address = parsePrefix(fieldValue)
-  const inside = address !== null && contains(query, address)
-  return operator === '=' || operator === 'contains' ? inside : !inside
-}
-
-/**
- * Matches announced or withdrawn routes against a prefix search.
- *
- * Same question the route analysis screen asks: a query with a mask selects the
- * routes inside it, a bare address selects the routes that cover it. Text that
- * is not an address at all stays a substring search over `prefix/length`.
- */
-function matchPrefixes(prefixes: BgpPrefix[], operator: MatchOperator, queryValue: FilterValue): boolean {
-  const matches = prefixMatcher(String(queryValue))
-  if (!matches) {
-    return matchStringArray(prefixes.map(formatPrefix), operator, queryValue)
-  }
-
-  const hit = prefixes.some(matches)
-  return operator === '=' || operator === 'contains' ? hit : !hit
-}
-
-/**
- * The prepared search for a query's prefix text, or null when the text is not
- * an address. Remembered across calls because one filter pass asks it of every
- * packet with the same text; one entry is enough, since a pass uses one query.
- */
-let lastPrefixQuery: { text: string; matches: ((route: BgpPrefix) => boolean) | null } | null = null
-function prefixMatcher(text: string): ((route: BgpPrefix) => boolean) | null {
-  if (lastPrefixQuery?.text !== text) {
-    const query = parsePrefix(text)
-    lastPrefixQuery = { text, matches: query ? compilePrefixQuery(query) : null }
-  }
-  return lastPrefixQuery.matches
-}
-
-function matchString(fieldValue: string, operator: MatchOperator, queryValue: FilterValue): boolean {
-  const queryStr = String(queryValue).toLowerCase()
-  const fieldLower = fieldValue.toLowerCase()
-
-  switch (operator) {
-    case '=':
-      return fieldLower === queryStr
-    case '!=':
-      return fieldLower !== queryStr
-    case 'contains':
-      return fieldLower.includes(queryStr)
-    case 'not contains':
-      return !fieldLower.includes(queryStr)
-  }
-}
-
-function matchNumber(fieldValue: number, operator: MatchOperator, queryValue: FilterValue): boolean {
-  if (typeof queryValue === 'number') {
-    switch (operator) {
-      case '=':
-        return fieldValue === queryValue
-      case '!=':
-        return fieldValue !== queryValue
-      case 'contains':
-      case 'not contains':
-        // contains doesn't make sense for single number comparison
-        return operator === 'contains' ? fieldValue === queryValue : fieldValue !== queryValue
-    }
-  }
-
-  // String comparison
-  const queryStr = String(queryValue)
-  const fieldStr = String(fieldValue)
-  switch (operator) {
-    case '=':
-      return fieldStr === queryStr
-    case '!=':
-      return fieldStr !== queryStr
-    case 'contains':
-      return fieldStr.includes(queryStr)
-    case 'not contains':
-      return !fieldStr.includes(queryStr)
-  }
-}
-
-function matchNumberArray(fieldValues: number[], operator: MatchOperator, queryValue: FilterValue): boolean {
-  // A quoted numeric value ("65001") is equivalent to the bare number
-  queryValue = coerceNumericValue(queryValue)
-
-  // Query is a single number
-  if (typeof queryValue === 'number') {
-    switch (operator) {
-      case '=':
-        // Exact match: array contains exactly this number only? Or array equals [queryValue]?
-        // For aspath, "=" with single value means the path contains this AS
-        return fieldValues.includes(queryValue)
-      case '!=':
-        return !fieldValues.includes(queryValue)
-      case 'contains':
-        return fieldValues.includes(queryValue)
-      case 'not contains':
-        return !fieldValues.includes(queryValue)
-    }
-  }
-
-  // Query is an array of numbers - check for subsequence match
-  if (Array.isArray(queryValue) && queryValue.every((v) => typeof v === 'number')) {
-    const queryNums = queryValue as number[]
-    switch (operator) {
-      case '=':
-        // Exact sequence match
-        return arraysEqual(fieldValues, queryNums)
-      case '!=':
-        return !arraysEqual(fieldValues, queryNums)
-      case 'contains':
-        // Contains as subsequence
-        return containsSubsequence(fieldValues, queryNums)
-      case 'not contains':
-        return !containsSubsequence(fieldValues, queryNums)
-    }
-  }
-
-  return false
+  return mpNextHop
 }
 
 /**
@@ -1356,22 +1304,6 @@ function coerceNumericValue(value: FilterValue): FilterValue {
     if (coerced.every((v) => typeof v === 'number')) return coerced as number[]
   }
   return value
-}
-
-function matchStringArray(fieldValues: string[], operator: MatchOperator, queryValue: FilterValue): boolean {
-  const queryStr = String(queryValue).toLowerCase()
-  const fieldLower = fieldValues.map((v) => v.toLowerCase())
-
-  switch (operator) {
-    case '=':
-      return fieldLower.includes(queryStr)
-    case '!=':
-      return !fieldLower.includes(queryStr)
-    case 'contains':
-      return fieldLower.some((v) => v.includes(queryStr))
-    case 'not contains':
-      return !fieldLower.some((v) => v.includes(queryStr))
-  }
 }
 
 function arraysEqual(a: number[], b: number[]): boolean {
@@ -1427,11 +1359,13 @@ export function matchPacket(packet: BgpPacket, query: ParsedQuery): boolean {
  * typing and scrolling responsive between them.
  */
 export function* filterPacketsWork(packets: BgpPacket[], query: ParsedQuery): Sliced<BgpPacket[]> {
+  if (query.expression === null) return packets.slice()
+  const match = compiled(query.expression)
   const matched: BgpPacket[] = []
   for (let index = 0; index < packets.length; index++) {
     if (pauseAt(index)) yield
     const packet = packets[index]
-    if (evaluate(query.expression, packet)) matched.push(packet)
+    if (match(packet)) matched.push(packet)
   }
   return matched
 }
@@ -1563,16 +1497,19 @@ export function getSuggestions(
     const values = valuesOf(field)
     const currentValue = String(lastToken.type === 'string' ? lastToken.value : lastToken.value).toLowerCase()
 
-    const filtered = values.filter((v) => v.toLowerCase().includes(currentValue))
-
-    if (filtered.length > 0) {
-      return filtered.slice(0, 15).map((v) => ({
-        text: v,
-        description: field,
-        insertText: v.includes(' ') ? `"${v}"` : v,
-      }))
+    const filtered: Suggestion[] = []
+    for (let i = 0; i < values.length; i++) {
+      const v = values[i]
+      if (v.toLowerCase().includes(currentValue)) {
+        filtered.push({
+          text: v,
+          description: field,
+          insertText: v.includes(' ') ? `"${v}"` : v,
+        })
+        if (filtered.length >= 15) break
+      }
     }
-    return []
+    return filtered
   }
 
   // After field - suggest operators
@@ -1813,6 +1750,22 @@ function* extractDynamicValues(packets: BgpPacket[]): Sliced<Record<string, Set<
     values.evpn_type.add(String(route.routeType))
   }
 
+  const addAnnounced = (p: BgpPrefix) => {
+    if (!firstListing(listedAnnounced, readAnnounced, p)) return
+    const text = formatPrefix(p)
+    values.prefix.add(text)
+    values.nlri.add(text)
+    addEvpn(p)
+  }
+  const addWithdrawn = (p: BgpPrefix) => {
+    if (!firstListing(listedWithdrawn, readWithdrawn, p)) return
+    const text = formatPrefix(p)
+    values.prefix.add(text)
+    values.withdrawn.add(text)
+    addEvpn(p)
+  }
+  const seenAsns = new Set<number>()
+
   for (let index = 0; index < packets.length; index++) {
     if (pauseAt(index)) yield
     const packet = packets[index]
@@ -1832,41 +1785,58 @@ function* extractDynamicValues(packets: BgpPacket[]): Sliced<Record<string, Set<
       if (msg.type === 'UPDATE') {
         const updateMsg = msg as BgpUpdateMessage
         if (firstTime(readAttributes, updateMsg.pathAttributes)) {
-          const aspath = getAsPath(updateMsg)
-          for (const asNum of aspath) {
-            values.asn.add(String(asNum))
+          let nextHop: string | null = null
+          let mpNextHop: string | null = null
+          for (const attr of updateMsg.pathAttributes) {
+            const parsed = attr.parsed
+            if (!parsed) continue
+            switch (parsed.type) {
+              case 'AS_PATH':
+                for (const seg of parsed.segments) {
+                  for (const asNum of seg.asNumbers) {
+                    if (!seenAsns.has(asNum)) {
+                      seenAsns.add(asNum)
+                      values.asn.add(String(asNum))
+                    }
+                  }
+                }
+                break
+              case 'ORIGIN':
+                if (parsed.value) values.origin.add(parsed.value)
+                break
+              case 'NEXT_HOP':
+                if (nextHop === null) nextHop = parsed.address
+                break
+              case 'COMMUNITIES':
+                for (const c of parsed.communities) values.community.add(c)
+                break
+              case 'LARGE_COMMUNITIES':
+                for (const c of parsed.communities) {
+                  values.community.add(`${c.globalAdmin}:${c.localData1}:${c.localData2}`)
+                }
+                break
+              case 'EXTENDED_COMMUNITIES':
+                for (const c of parsed.communities) {
+                  values.ext_community.add(formatExtendedCommunity(c))
+                  if (c.kind === 'Route Target') values.rt.add(c.value)
+                }
+                break
+              case 'MP_REACH_NLRI':
+                if (mpNextHop === null && parsed.nextHop) mpNextHop = parsed.nextHop
+                for (const p of parsed.nlri) addAnnounced(p)
+                break
+              case 'MP_UNREACH_NLRI':
+                for (const p of parsed.withdrawnRoutes) addWithdrawn(p)
+                break
+            }
           }
-          const origin = getOrigin(updateMsg)
-          if (origin) values.origin.add(origin)
-          const nexthop = getNextHop(updateMsg)
-          if (nexthop) values.next_hop.add(nexthop)
-          for (const c of getCommunities(updateMsg)) {
-            values.community.add(c)
-          }
-          for (const c of getLargeCommunities(updateMsg)) {
-            values.community.add(c) // Merge large communities into community
-          }
-          for (const c of getExtendedCommunities(updateMsg)) {
-            values.ext_community.add(formatExtendedCommunity(c))
-            if (c.kind === 'Route Target') values.rt.add(c.value)
-          }
+          const nh = nextHop ?? mpNextHop
+          if (nh) values.next_hop.add(nh)
         }
         // Announced and withdrawn are remembered apart: a prefix seen
         // announced still has to land among the withdrawn when it goes.
-        for (const p of getNlriPrefixes(updateMsg)) {
-          if (!firstListing(listedAnnounced, readAnnounced, p)) continue
-          const text = formatPrefix(p)
-          values.prefix.add(text)
-          values.nlri.add(text)
-          addEvpn(p)
-        }
-        for (const p of getWithdrawnPrefixes(updateMsg)) {
-          if (!firstListing(listedWithdrawn, readWithdrawn, p)) continue
-          const text = formatPrefix(p)
-          values.prefix.add(text)
-          values.withdrawn.add(text)
-          addEvpn(p)
-        }
+        for (const p of updateMsg.nlri) addAnnounced(p)
+        for (const p of updateMsg.withdrawnRoutes) addWithdrawn(p)
       }
     }
   }
@@ -1877,6 +1847,14 @@ function* extractDynamicValues(packets: BgpPacket[]): Sliced<Record<string, Set<
 /** Whether a field's suggestions are a fixed list, needing nothing from the capture. */
 function hasStaticValues(field: FilterFieldName): boolean {
   return !isBidirectionalField(field) && (!FILTER_FIELDS[field] || FILTER_FIELDS[field].values.length > 0)
+}
+
+/**
+ * Sorted distinct values for a filter field in `packets`, backed by the same
+ * cache as `getSuggestions` and `filterValuesForAsync`.
+ */
+export function getFilterFieldValues(packets: BgpPacket[], field: FilterFieldName): string[] {
+  return getFieldValues(field, () => dynamicValuesFor(packets))
 }
 
 /** `dynamicValuesOf` is only called for a field whose values come from the capture. */

@@ -1,23 +1,15 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { MessageTypeLabel } from './MessageTypeLabel'
-import type { BgpMessage, BgpPacket, BgpUpdateMessage } from '../../lib/bgp/types'
+import type { BgpMessage, BgpUpdateMessage } from '../../lib/bgp/types'
 import { endOfRibMarker, countUpdatePrefixes } from '../../lib/bgp/update'
 import {
   summarizePacketPrefixes,
   type PrefixGroup,
 } from '../../lib/packet-columns'
-import type { GenericPacket } from '../../lib/pcap'
 import { formatDelta } from '../../lib/format-time'
 import type { PacketColumnId } from '../../hooks/usePacketColumns'
 import { useI18n, type Messages } from '../../i18n'
-
-/**
- * A row in the packet list: either a packet the BGP parser understood, or a
- * plain IP packet shown in "All Packets" mode.
- */
-export type DisplayPacket =
-  | { kind: 'bgp'; packet: BgpPacket; timestamp: Date }
-  | { kind: 'generic'; packet: GenericPacket; timestamp: Date }
+import { isBgpDisplayPacket, type DisplayPacket } from './display-packet'
 
 type ColumnId = PacketColumnId
 
@@ -42,10 +34,7 @@ const ALL_COLUMNS: ColumnDef[] = [
   {
     id: 'index',
     width: 'w-12',
-    getValue: (dp) => {
-      const frameIndex = dp.kind === 'bgp' ? dp.packet.frameIndex : dp.packet.frameIndex
-      return <span className="text-muted font-mono">{frameIndex}</span>
-    },
+    getValue: (dp) => <span className="text-muted font-mono">{dp.frameIndex}</span>,
   },
   {
     id: 'time',
@@ -76,33 +65,21 @@ const ALL_COLUMNS: ColumnDef[] = [
   },
   {
     id: 'src',
-    getValue: (dp) => {
-      const ip = dp.kind === 'bgp' ? dp.packet.srcIp : dp.packet.srcIp
-      return <span className="font-mono">{ip}</span>
-    },
+    getValue: (dp) => <span className="font-mono">{dp.srcIp}</span>,
   },
   {
     id: 'srcPort',
     width: 'w-16',
-    getValue: (dp) => {
-      const port = dp.kind === 'bgp' ? dp.packet.srcPort : dp.packet.srcPort
-      return <span className="font-mono text-muted">{port ?? '-'}</span>
-    },
+    getValue: (dp) => <span className="font-mono text-muted">{dp.srcPort ?? '-'}</span>,
   },
   {
     id: 'dst',
-    getValue: (dp) => {
-      const ip = dp.kind === 'bgp' ? dp.packet.dstIp : dp.packet.dstIp
-      return <span className="font-mono">{ip}</span>
-    },
+    getValue: (dp) => <span className="font-mono">{dp.dstIp}</span>,
   },
   {
     id: 'dstPort',
     width: 'w-16',
-    getValue: (dp) => {
-      const port = dp.kind === 'bgp' ? dp.packet.dstPort : dp.packet.dstPort
-      return <span className="font-mono text-muted">{port ?? '-'}</span>
-    },
+    getValue: (dp) => <span className="font-mono text-muted">{dp.dstPort ?? '-'}</span>,
   },
   {
     id: 'protocol',
@@ -113,30 +90,30 @@ const ALL_COLUMNS: ColumnDef[] = [
       // and warning in a tool people open to find faults; and the severity and
       // msg-* palettes have to keep meaning what they say. BGP rows carry the
       // subject of the app, so they stay prominent while the rest recede.
-      if (dp.kind === 'bgp') {
+      if (isBgpDisplayPacket(dp)) {
         return <span className="text-xs font-semibold text-strong">BGP</span>
       }
-      return <span className="text-xs font-medium text-dim">{dp.packet.protocol}</span>
+      return <span className="text-xs font-medium text-dim">{dp.protocol}</span>
     },
   },
   {
     id: 'type',
     width: 'w-28',
     getValue: (dp) => {
-      if (dp.kind === 'bgp') {
-        const messages = dp.packet.messages
+      if (isBgpDisplayPacket(dp)) {
+        const messages = dp.messages
         // Several messages in one segment: the first names the row, the
         // count says there is more.
         return <MessageTypeLabel type={messages[0].type} extra={messages.length - 1} />
       }
       // For generic packets, show TCP flags if available
-      if (dp.packet.tcpFlags) {
+      if (dp.tcpFlags) {
         const flags: string[] = []
-        if (dp.packet.tcpFlags.syn) flags.push('S')
-        if (dp.packet.tcpFlags.ack) flags.push('A')
-        if (dp.packet.tcpFlags.fin) flags.push('F')
-        if (dp.packet.tcpFlags.rst) flags.push('R')
-        if (dp.packet.tcpFlags.psh) flags.push('P')
+        if (dp.tcpFlags.syn) flags.push('S')
+        if (dp.tcpFlags.ack) flags.push('A')
+        if (dp.tcpFlags.fin) flags.push('F')
+        if (dp.tcpFlags.rst) flags.push('R')
+        if (dp.tcpFlags.psh) flags.push('P')
         return <span className="font-mono text-xs text-muted">[{flags.join('')}]</span>
       }
       return <span className="text-dim">-</span>
@@ -150,8 +127,8 @@ const ALL_COLUMNS: ColumnDef[] = [
     // column's "+3" as "4 msgs".
     id: 'info',
     getValue: (dp, _index, t) => {
-      if (dp.kind === 'bgp') {
-        const messages = dp.packet.messages
+      if (isBgpDisplayPacket(dp)) {
+        const messages = dp.messages
         const summary = summarizePacketPrefixes(messages)
         if (summary && (summary.announced.shown.length > 0 || summary.withdrawn.shown.length > 0)) {
           const { announced, withdrawn } = summary
@@ -174,8 +151,8 @@ const ALL_COLUMNS: ColumnDef[] = [
         return <span className="text-muted truncate">{text}</span>
       }
       // For generic packets, show port info
-      const src = dp.packet.srcPort ?? '?'
-      const dst = dp.packet.dstPort ?? '?'
+      const src = dp.srcPort ?? '?'
+      const dst = dp.dstPort ?? '?'
       return <span className="text-muted truncate">{src} → {dst}</span>
     },
   },
@@ -183,8 +160,8 @@ const ALL_COLUMNS: ColumnDef[] = [
     id: 'length',
     width: 'w-14',
     getValue: (dp) => {
-      if (dp.kind === 'generic') {
-        return <span className="font-mono text-muted">{dp.packet.payloadLength}</span>
+      if (!isBgpDisplayPacket(dp)) {
+        return <span className="font-mono text-muted">{dp.payloadLength}</span>
       }
       return <span className="font-mono text-muted">-</span>
     },
@@ -192,9 +169,9 @@ const ALL_COLUMNS: ColumnDef[] = [
   {
     id: 'asPath',
     getValue: (dp) => {
-      if (dp.kind !== 'bgp') return null
+      if (!isBgpDisplayPacket(dp)) return null
       // Find first UPDATE message with AS_PATH
-      for (const msg of dp.packet.messages) {
+      for (const msg of dp.messages) {
         if (msg.type !== 'UPDATE') continue
         const update = msg as BgpUpdateMessage
         const asPathAttr = update.pathAttributes?.find((a) => a.typeName === 'AS_PATH')
@@ -209,10 +186,10 @@ const ALL_COLUMNS: ColumnDef[] = [
     id: 'nlriCount',
     width: 'w-12',
     getValue: (dp) => {
-      if (dp.kind !== 'bgp') return null
+      if (!isBgpDisplayPacket(dp)) return null
       // Sum NLRI from all UPDATE messages
       let total = 0
-      for (const msg of dp.packet.messages) {
+      for (const msg of dp.messages) {
         if (msg.type === 'UPDATE') {
           total += (msg as BgpUpdateMessage).nlri?.length ?? 0
         }
@@ -224,10 +201,10 @@ const ALL_COLUMNS: ColumnDef[] = [
     id: 'withdrawnCount',
     width: 'w-12',
     getValue: (dp) => {
-      if (dp.kind !== 'bgp') return null
+      if (!isBgpDisplayPacket(dp)) return null
       // Sum withdrawn routes from all UPDATE messages
       let total = 0
-      for (const msg of dp.packet.messages) {
+      for (const msg of dp.messages) {
         if (msg.type === 'UPDATE') {
           total += (msg as BgpUpdateMessage).withdrawnRoutes?.length ?? 0
         }
@@ -257,7 +234,7 @@ function PrefixGroupCell({ group, className }: { group: PrefixGroup; className: 
 }
 
 interface PacketListProps {
-  packets: DisplayPacket[]
+  packets: readonly DisplayPacket[]
   selectedIndex: number | null
   onSelect: (index: number) => void
   baseTimestamp?: Date
@@ -503,7 +480,7 @@ export function PacketList({
             const index = startIndex + i
             const isSelected = index === selectedIndex
             const isHighlighted = index === highlightedIndex
-            const isBgp = dp.kind === 'bgp'
+            const isBgp = isBgpDisplayPacket(dp)
 
             return (
               <tr
@@ -547,5 +524,5 @@ export function PacketList({
  * captures, and the question is almost always about the ones between them.
  */
 function isKeepaliveOnly(dp: DisplayPacket): boolean {
-  return dp.kind === 'bgp' && dp.packet.messages.every((m) => m.type === 'KEEPALIVE')
+  return isBgpDisplayPacket(dp) && dp.messages.every((m) => m.type === 'KEEPALIVE')
 }

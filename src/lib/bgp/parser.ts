@@ -5,14 +5,13 @@ import type { RawPacket } from '../pcap/types'
 import {
   type BgpPacket,
   type BgpMessage,
-  type BgpMessageHeader,
   type BgpOpenMessage,
   type BgpParseResult,
   BgpMessageType,
 } from './types'
 import { parseOpenMessage } from './open'
 import { parseNotificationMessage } from './notification'
-import { parseUpdateMessage } from './update'
+import { parseUpdateMessageReader } from './update'
 import { BgpSessionTracker, endpointKey, type UpdateDecoding } from './session'
 import { getAfiName, getSafiName } from './constants'
 import { NO_WARNINGS, SharedDecodedValues, fitted } from './shared-decode'
@@ -20,6 +19,8 @@ import { NO_WARNINGS, SharedDecodedValues, fitted } from './shared-decode'
 const BGP_HEADER_LENGTH = 19
 const BGP_MIN_MESSAGE_LENGTH = 19
 const BGP_MAX_MESSAGE_LENGTH = 4096
+const EMPTY_BYTES = new Uint8Array(0)
+const KEEPALIVE_MESSAGE: BgpMessage = { type: 'KEEPALIVE' }
 
 /**
  * TCP segment reassembly
@@ -52,13 +53,6 @@ const BGP_MAX_MESSAGE_LENGTH = 4096
  * considered desynced: we drop the buffer and emit a warning instead of
  * retaining it and growing unbounded.
  */
-
-/**
- * Identify a directional TCP flow for reassembly bookkeeping
- */
-function flowKey(raw: RawPacket): string {
-  return `${raw.srcIp}:${raw.srcPort}->${raw.dstIp}:${raw.dstPort}`
-}
 
 /**
  * Concatenate two byte buffers
@@ -150,36 +144,68 @@ function createBgpDecoder() {
   const sessions = new BgpSessionTracker()
   // One copy of each value the capture repeats; see shared-decode.ts.
   const shared = new SharedDecodedValues()
+  const packetWarnings: string[] = []
+
+  // Cache the last directional flow's keys and decoding: consecutive packets
+  // usually belong to the same flow, avoiding three string concatenations per packet.
+  let lastSrcIp = ''
+  let lastDstIp = ''
+  let lastSrcPort = -1
+  let lastDstPort = -1
+  let lastFlowKey = ''
+  let lastFrom = ''
+  let lastTo = ''
+  let lastDecoding: UpdateDecoding | null = null
 
   /** Decode one packet; `i` is its position in the capture's TCP packets. */
   function addPacket(raw: RawPacket, i: number): void {
-    const packetWarnings: string[] = []
-    const key = flowKey(raw)
+    if (packetWarnings.length > 0) packetWarnings.length = 0
+
+    if (
+      raw.srcIp !== lastSrcIp ||
+      raw.dstIp !== lastDstIp ||
+      raw.srcPort !== lastSrcPort ||
+      raw.dstPort !== lastDstPort
+    ) {
+      lastSrcIp = raw.srcIp
+      lastDstIp = raw.dstIp
+      lastSrcPort = raw.srcPort
+      lastDstPort = raw.dstPort
+      lastFrom = endpointKey(lastSrcIp, lastSrcPort)
+      lastTo = endpointKey(lastDstIp, lastDstPort)
+      lastFlowKey = `${lastFrom}->${lastTo}`
+      lastDecoding = null
+    }
 
     try {
-      const leftover = flowBuffers.get(key)
+      const leftover = flowBuffers.size > 0 ? flowBuffers.get(lastFlowKey) : undefined
       const payload =
         leftover && leftover.length > 0 ? concatBytes(leftover, raw.tcpPayload) : raw.tcpPayload
 
-      const from = endpointKey(raw.srcIp, raw.srcPort)
-      const to = endpointKey(raw.dstIp, raw.dstPort)
-      const { messages, remainder } = parseBgpMessages(payload, packetWarnings, i + 1, {
-        decoding: () => sessions.decodingFor(from, to),
-        observeOpen: (open) => sessions.observeOpen(from, open),
-        shared,
-      })
+      const decoding = lastDecoding ?? (lastDecoding = sessions.decodingFor(lastFrom, lastTo))
+      const { messages, remainder, sawOpen } = parseBgpMessages(
+        payload,
+        packetWarnings,
+        i + 1,
+        sessions,
+        lastFrom,
+        lastTo,
+        decoding,
+        shared
+      )
+      if (sawOpen) lastDecoding = null
 
       if (remainder.length > BGP_MAX_MESSAGE_LENGTH) {
         packetWarnings.push(
-          `Packet ${i + 1}: TCP flow ${key} appears desynced ` +
+          `Packet ${i + 1}: TCP flow ${lastFlowKey} appears desynced ` +
             `(buffered ${remainder.length} bytes exceeds max BGP message length ` +
             `${BGP_MAX_MESSAGE_LENGTH}). Discarding buffered data.`
         )
-        flowBuffers.delete(key)
+        flowBuffers.delete(lastFlowKey)
       } else if (remainder.length > 0) {
-        flowBuffers.set(key, remainder)
-      } else {
-        flowBuffers.delete(key)
+        flowBuffers.set(lastFlowKey, remainder)
+      } else if (leftover) {
+        flowBuffers.delete(lastFlowKey)
       }
 
       if (messages.length > 0) {
@@ -192,11 +218,13 @@ function createBgpDecoder() {
           dstPort: raw.dstPort,
           messages,
           rawData: raw.tcpPayload,
-          parseWarnings: packetWarnings.length > 0 ? [...packetWarnings] : NO_WARNINGS,
+          parseWarnings: packetWarnings.length > 0 ? packetWarnings.slice() : NO_WARNINGS,
         }))
       }
 
-      warnings.push(...packetWarnings)
+      if (packetWarnings.length > 0) {
+        for (let w = 0; w < packetWarnings.length; w++) warnings.push(packetWarnings[w])
+      }
     } catch (e) {
       warnings.push(
         `Packet ${i + 1}: BGP parse error - ${e instanceof Error ? e.message : String(e)}`
@@ -229,44 +257,34 @@ function createBgpDecoder() {
 interface BgpMessagesResult {
   messages: BgpMessage[]
   remainder: Uint8Array
-}
-
-/**
- * Parse multiple BGP messages from a TCP payload
- */
-/**
- * How a payload's messages connect back to the session they belong to: the
- * decoding rules in force for this direction, and somewhere to report an OPEN
- * so that later messages are read the way the session agreed.
- */
-interface SessionContext {
-  decoding: () => UpdateDecoding
-  observeOpen: (open: BgpOpenMessage) => void
-  /** The capture's shared decoded values, when decoding a whole capture. */
-  shared?: SharedDecodedValues
+  sawOpen: boolean
 }
 
 function parseBgpMessages(
   payload: Uint8Array,
   warnings: string[],
   packetIndex: number,
-  session: SessionContext
+  sessions: BgpSessionTracker,
+  from: string,
+  to: string,
+  initialDecoding: UpdateDecoding,
+  shared: SharedDecodedValues
 ): BgpMessagesResult {
   const messages: BgpMessage[] = []
   const reader = new BinaryReader(payload, false) // BGP uses network byte order (big-endian)
+  let decoding = initialDecoding
+  let sawOpen = false
 
   while (reader.remaining() >= BGP_HEADER_LENGTH) {
     const startOffset = reader.offset
 
-    // Validate marker
-    const marker = reader.peek(16)
-    if (!validateMarker(marker)) {
+    // Validate marker (16 bytes of 0xFF) without allocating a view.
+    if (!reader.hasBgpMarker()) {
       // Could be a genuinely corrupt stream, or a flow whose alignment we've
       // lost (e.g. a missed segment). Either way we can't safely resume
       // parsing from here in this call; the unparsed tail (from startOffset
-      // onward, i.e. reader.offset, since peek() doesn't advance it) is left
-      // for the caller to decide whether to keep buffering (bounded by the
-      // per-flow cap) or give up on.
+      // onward) is left for the caller to decide whether to keep buffering
+      // (bounded by the per-flow cap) or give up on.
       warnings.push(
         `Packet ${packetIndex}: Invalid BGP marker at offset ${startOffset}. ` +
           `Possible TCP segment fragmentation or corrupt data.`
@@ -290,29 +308,35 @@ function parseBgpMessages(
       break
     }
 
-    // Read the complete message
-    const header = parseBgpHeader(reader)
-    const messageBodyLength = header.length - BGP_HEADER_LENGTH
+    // Consume header: marker already checked above.
+    reader.skip(16)
+    const headerLength = reader.readUint16()
+    const headerType = reader.readUint8()
+    const messageBodyLength = headerLength - BGP_HEADER_LENGTH
     const messageReader = reader.subReader(messageBodyLength)
 
     try {
       const message = parseBgpMessageBody(
-        header.type,
+        headerType,
         messageReader,
-        session.decoding(),
+        decoding,
         warnings,
         packetIndex,
-        session.shared
+        shared
       )
       if (message) {
         // Registered as it is read, so an OPEN and an UPDATE arriving in the
         // same segment are still read in the right order.
-        if (message.type === 'OPEN') session.observeOpen(message)
+        if (message.type === 'OPEN') {
+          sessions.observeOpen(from, message as BgpOpenMessage)
+          decoding = sessions.decodingFor(from, to)
+          sawOpen = true
+        }
         messages.push(message)
       }
     } catch (e) {
       warnings.push(
-        `Packet ${packetIndex}: Error parsing BGP message type ${header.type}: ` +
+        `Packet ${packetIndex}: Error parsing BGP message type ${headerType}: ` +
           `${e instanceof Error ? e.message : String(e)}`
       )
     }
@@ -323,35 +347,9 @@ function parseBgpMessages(
   // or is waiting on more bytes for a message in progress - is returned as the
   // remainder. The caller (parseBgpFromPackets) is responsible for bounding
   // how large this is allowed to grow across segments of the same flow.
-  const remainder = payload.slice(reader.offset)
+  const remainder = reader.offset === payload.length ? EMPTY_BYTES : payload.slice(reader.offset)
 
-  return { messages: fitted(messages), remainder }
-}
-
-/**
- * Validate BGP marker (16 bytes of 0xFF)
- */
-function validateMarker(marker: Uint8Array): boolean {
-  if (marker.length < 16) {
-    return false
-  }
-  for (let i = 0; i < 16; i++) {
-    if (marker[i] !== 0xff) {
-      return false
-    }
-  }
-  return true
-}
-
-/**
- * Parse BGP message header
- */
-function parseBgpHeader(reader: BinaryReader): BgpMessageHeader {
-  const marker = reader.readBytes(16)
-  const length = reader.readUint16()
-  const type = reader.readUint8()
-
-  return { marker, length, type }
+  return { messages: fitted(messages), remainder, sawOpen }
 }
 
 /**
@@ -370,15 +368,13 @@ function parseBgpMessageBody(
       return parseOpenMessage(reader)
 
     case BgpMessageType.UPDATE: {
-      // parseUpdateMessage expects raw bytes, not a BinaryReader
-      const updateData = reader.readBytes(reader.remaining())
       // Into the packet's own list, so they surface next to the packet they
       // came from. These used to go into a module-level array that nothing ever
       // read, which meant the UPDATE parser's warnings — a prefix length past
       // the family maximum, an NLRI block that decodes two different ways —
       // were collected and then dropped. The parser was talking to no one.
       const before = warnings.length
-      const message = parseUpdateMessage(updateData, warnings, decoding, shared)
+      const message = parseUpdateMessageReader(reader, warnings, decoding, shared)
       for (let i = before; i < warnings.length; i++) {
         warnings[i] = `Packet ${packetIndex}: ${warnings[i]}`
       }
@@ -389,7 +385,7 @@ function parseBgpMessageBody(
       return parseNotificationMessage(reader)
 
     case BgpMessageType.KEEPALIVE:
-      return { type: 'KEEPALIVE' }
+      return KEEPALIVE_MESSAGE
 
     case BgpMessageType.ROUTE_REFRESH:
       return parseRouteRefreshMessage(reader)

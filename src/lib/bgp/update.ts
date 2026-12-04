@@ -1,7 +1,7 @@
 import { BinaryReader } from '../pcap/reader'
 import { getAfiName, getSafiName } from './constants'
 import { DEFAULT_DECODING, afiSafiKey, type UpdateDecoding } from './session'
-import { formatEvpnRoute, parseEvpnNlri } from './evpn'
+import { parseEvpnPrefixes } from './evpn'
 import { parseExtendedCommunities } from './extended-communities'
 import {
   NO_PREFIXES,
@@ -20,6 +20,14 @@ import type {
 
 const AS_PATH_TYPE_CODE = 2
 const AS4_PATH_TYPE_CODE = 17
+
+const ORIGIN_NAMES = ['IGP', 'EGP', 'INCOMPLETE'] as const
+const AS_PATH_SEGMENT_NAMES: Record<number, AsPathSegment['type']> = {
+  1: 'AS_SET',
+  2: 'AS_SEQUENCE',
+  3: 'AS_CONFED_SEQUENCE',
+  4: 'AS_CONFED_SET',
+}
 
 // Path Attribute Type Codes
 const PATH_ATTR_TYPES: Record<number, string> = {
@@ -52,17 +60,28 @@ export function parseUpdateMessage(
   decoding: UpdateDecoding = DEFAULT_DECODING,
   shared?: SharedDecodedValues
 ): BgpUpdateMessage {
-  const reader = new BinaryReader(data, false) // BGP uses network byte order (big-endian)
+  return parseUpdateMessageReader(new BinaryReader(data, false), warnings, decoding, shared)
+}
 
+/** Internal reader-based entry point so `bgp/parser.ts` avoids copying/re-wrapping bytes per UPDATE. */
+export function parseUpdateMessageReader(
+  reader: BinaryReader,
+  warnings: string[],
+  decoding: UpdateDecoding = DEFAULT_DECODING,
+  shared?: SharedDecodedValues
+): BgpUpdateMessage {
   // The classic fields carry IPv4 unicast only; anything else travels in
   // MP_REACH/MP_UNREACH, which name their own address family.
-  const ipv4Unicast = { afi: 1, addPath: negotiatedAddPath(decoding, 1, 1), shared }
+  const addPath = negotiatedAddPath(decoding, 1, 1)
 
   // Withdrawn Routes Length (2 bytes)
   const withdrawnRoutesLength = reader.readUint16()
 
   // Parse withdrawn routes
-  const withdrawnRoutes = parsePrefixes(reader, withdrawnRoutesLength, warnings, ipv4Unicast)
+  const withdrawnRoutes =
+    withdrawnRoutesLength === 0
+      ? NO_PREFIXES
+      : parsePrefixes(reader, withdrawnRoutesLength, warnings, 1, addPath, shared)
 
   // Total Path Attribute Length (2 bytes)
   const totalPathAttrLength = reader.readUint16()
@@ -70,8 +89,9 @@ export function parseUpdateMessage(
   const pathAttributes = parsePathAttributeBlock(reader, totalPathAttrLength, warnings, decoding, shared)
 
   // Parse NLRI (remaining bytes)
-  const nlriLength = data.length - reader.getPosition()
-  const nlri = parsePrefixes(reader, nlriLength, warnings, ipv4Unicast)
+  const nlriLength = reader.remaining()
+  const nlri =
+    nlriLength === 0 ? NO_PREFIXES : parsePrefixes(reader, nlriLength, warnings, 1, addPath, shared)
 
   return {
     type: 'UPDATE',
@@ -151,15 +171,6 @@ function maxPrefixLength(afi: number): number {
 /** SAFI 70: EVPN, whose NLRI is a tagged union rather than a list of prefixes. */
 const SAFI_EVPN = 70
 
-/** EVPN routes ride through the prefix pipeline carrying their decoded form. */
-function evpnPrefixes(reader: BinaryReader, length: number, warnings: string[]): BgpPrefix[] {
-  return parseEvpnNlri(reader, length, warnings).map((route) => ({
-    prefix: formatEvpnRoute(route),
-    length: 0,
-    evpn: route,
-  }))
-}
-
 /**
  * Read a run of NLRI entries.
  *
@@ -176,11 +187,12 @@ function parsePrefixes(
   reader: BinaryReader,
   length: number,
   warnings: string[],
-  options: { afi?: number; addPath?: boolean | null; shared?: SharedDecodedValues } = {}
+  afi = 1,
+  negotiatedAddPath: boolean | null = null,
+  shared?: SharedDecodedValues
 ): BgpPrefix[] {
-  const { afi = 1, shared } = options
   if (length === 0) return NO_PREFIXES
-  const addPath = resolveAddPath(reader, length, warnings, afi, options.addPath ?? null)
+  const addPath = resolveAddPath(reader, length, warnings, afi, negotiatedAddPath)
   const prefixes: BgpPrefix[] = []
   const endPos = reader.getPosition() + length
   const limit = maxPrefixLength(afi)
@@ -222,23 +234,37 @@ function parsePrefixes(
       break
     }
 
-    // The common case — a shared IPv4 prefix — is read without a byte view:
+    // The common case — an IPv4 prefix — is read without a byte view:
     // it was an allocation per route, and most routes are repeats the table
     // already holds.
-    if (pathId === undefined && shared && afi !== 2 && prefixBytes <= 4) {
-      prefixes.push(sharedIpv4Prefix(shared, reader.readAddressBits(prefixBytes), prefixLength))
+    if (afi !== 2 && prefixBytes <= 4) {
+      const address = reader.readAddressBits(prefixBytes)
+      if (shared) {
+        prefixes.push(
+          pathId === undefined
+            ? sharedIpv4Prefix(shared, address, prefixLength)
+            : sharedAddPathIpv4Prefix(shared, address, prefixLength, pathId)
+        )
+      } else {
+        const prefix = formatIpv4AddressBits(address)
+        prefixes.push(pathId !== undefined ? { prefix, length: prefixLength, pathId } : { prefix, length: prefixLength })
+      }
       continue
     }
 
     const octets = reader.readBytes(prefixBytes)
     prefixes.push(
-      pathId === undefined && shared && (afi !== 2 || shared.otherPrefixes.active())
+      pathId === undefined && shared && shared.otherPrefixes.active()
         ? sharedPrefix(shared, afi, octets, prefixLength)
         : decodePrefix(afi, octets, prefixLength, pathId)
     )
   }
 
   return prefixes.length > 0 ? fitted(prefixes) : NO_PREFIXES
+}
+
+function formatIpv4AddressBits(address: number): string {
+  return `${address >>> 24}.${(address >>> 16) & 255}.${(address >>> 8) & 255}.${address & 255}`
 }
 
 function decodePrefix(afi: number, octets: Uint8Array, prefixLength: number, pathId: number | undefined): BgpPrefix {
@@ -248,16 +274,34 @@ function decodePrefix(afi: number, octets: Uint8Array, prefixLength: number, pat
   return pathId !== undefined ? { prefix, length: prefixLength, pathId } : { prefix, length: prefixLength }
 }
 
-/** The capture's one copy of a prefix, decoded on first sight. */
 /** The shared IPv4 prefix for `address` (four octets as an int32) and `prefixLength`. */
 function sharedIpv4Prefix(shared: SharedDecodedValues, address: number, prefixLength: number): BgpPrefix {
   return (
     shared.ipv4Prefixes.get(address, prefixLength) ??
     shared.ipv4Prefixes.set(address, prefixLength, {
-      prefix: `${address >>> 24}.${(address >>> 16) & 255}.${(address >>> 8) & 255}.${address & 255}`,
+      prefix: formatIpv4AddressBits(address),
       length: prefixLength,
     })
   )
+}
+
+/** The shared ADD-PATH IPv4 prefix for `(address, prefixLength, pathId)`, reusing the address text. */
+function sharedAddPathIpv4Prefix(
+  shared: SharedDecodedValues,
+  address: number,
+  prefixLength: number,
+  pathId: number
+): BgpPrefix {
+  const known = shared.addPathIpv4Prefixes.get(address, prefixLength, pathId)
+  if (known) return known
+  // Reuse the text from the plain IPv4 prefix cache so multiple paths for one
+  // prefix share a single dotted-quad string.
+  const base = sharedIpv4Prefix(shared, address, prefixLength)
+  return shared.addPathIpv4Prefixes.set(address, prefixLength, pathId, {
+    prefix: base.prefix,
+    length: prefixLength,
+    pathId,
+  })
 }
 
 function sharedPrefix(shared: SharedDecodedValues, afi: number, octets: Uint8Array, prefixLength: number): BgpPrefix {
@@ -376,9 +420,7 @@ function resolveAddPath(
 }
 
 function formatIpv4Prefix(octets: Uint8Array, _prefixLength: number): string {
-  const fullOctets = new Uint8Array(4)
-  fullOctets.set(octets)
-  return `${fullOctets[0]}.${fullOctets[1]}.${fullOctets[2]}.${fullOctets[3]}`
+  return `${octets[0] ?? 0}.${octets[1] ?? 0}.${octets[2] ?? 0}.${octets[3] ?? 0}`
 }
 
 /**
@@ -408,45 +450,60 @@ export function parsePathAttribute(
   shared?: SharedDecodedValues
 ): BgpPathAttribute {
   const flagsByte = reader.readUint8()
-  const flags = ATTRIBUTE_FLAGS[flagsByte >> 4]
+  const flagNibble = flagsByte >> 4
+  const flags = ATTRIBUTE_FLAGS[flagNibble]
 
   const typeCode = reader.readUint8()
   const typeName = PATH_ATTR_TYPES[typeCode] ?? `UNKNOWN(${typeCode})`
 
   const length = flags.extendedLength ? reader.readUint16() : reader.readUint8()
 
-  const rawValue = reader.readBytes(length)
-
   // Only AS_PATH reads differently under a different session; the others
   // depend on their bytes alone. The routes-carrying attributes never share.
   const table = shared && typeCode !== 14 && typeCode !== 15 ? shared.attributes(typeCode) : undefined
-  const key = table?.active() ? attributeKey(flagsByte >> 4, typeCode, rawValue, decoding) : undefined
-  if (key !== undefined) {
-    const known = table!.get(key)
-    if (known) return known
+  let key: string | number | undefined
+  if (table?.active()) {
+    if (!reader.hasBytes(length)) {
+      throw new RangeError(`Buffer underflow: cannot read ${length} bytes`)
+    }
+    if (length <= 4 && typeCode !== AS_PATH_TYPE_CODE) {
+      const saved = reader.offset
+      let bits = 0
+      for (let i = 0; i < length; i++) bits = bits * 256 + reader.readUint8()
+      // flags (4 bits), length (0-4), value (32 bits): exact in a double.
+      key = (flagNibble * 8 + length) * 0x1_0000_0000 + bits
+      const known = table.get(key)
+      if (known) return known
+      reader.seek(saved)
+    } else {
+      key = bytesKey(
+        `${flagNibble}|${typeCode === AS_PATH_TYPE_CODE ? decoding.fourByteAs : ''}|`,
+        reader.peek(length)
+      )
+      const known = table.get(key)
+      if (known) {
+        reader.skip(length)
+        return known
+      }
+    }
   }
+
+  const valueReader = reader.subReader(length)
   const warningsBefore = warnings.length
-  const attribute = decodePathAttribute(flags, typeCode, typeName, length, rawValue, warnings, decoding)
+  const attribute = decodePathAttribute(
+    flags,
+    typeCode,
+    typeName,
+    length,
+    valueReader,
+    warnings,
+    decoding,
+    shared
+  )
   if (key !== undefined && warnings.length === warningsBefore && isShareableAttribute(attribute)) {
     table!.set(key, attribute)
   }
   return attribute
-}
-
-/**
- * What identifies an attribute's decoding within its type: its flags, its
- * bytes, and for AS_PATH the session's AS width. The short ones — ORIGIN,
- * NEXT_HOP, MED, LOCAL_PREF, which are most of them — are keyed by a number,
- * which costs no allocation and hashes far faster than a string.
- */
-function attributeKey(flags: number, typeCode: number, value: Uint8Array, decoding: UpdateDecoding): string | number {
-  if (value.length <= 4 && typeCode !== AS_PATH_TYPE_CODE) {
-    let bits = 0
-    for (let i = 0; i < value.length; i++) bits = bits * 256 + value[i]
-    // flags (4 bits), length (0-4), value (32 bits): exact in a double.
-    return (flags * 8 + value.length) * 0x1_0000_0000 + bits
-  }
-  return bytesKey(`${flags}|${typeCode === AS_PATH_TYPE_CODE ? decoding.fourByteAs : ''}|`, value)
 }
 
 function decodePathAttribute(
@@ -454,41 +511,42 @@ function decodePathAttribute(
   typeCode: number,
   typeName: string,
   length: number,
-  rawValue: Uint8Array,
+  valueReader: BinaryReader,
   warnings: string[],
-  decoding: UpdateDecoding
+  decoding: UpdateDecoding,
+  shared?: SharedDecodedValues
 ): BgpPathAttribute {
-
   // Try to parse the attribute value
   let parsed: ParsedPathAttribute | undefined
 
   try {
-    parsed = parsePathAttributeValue(typeCode, rawValue, warnings, decoding)
+    parsed = parsePathAttributeValue(typeCode, valueReader, length, warnings, decoding, shared)
   } catch (e) {
     warnings.push(`Failed to parse ${typeName}: ${e instanceof Error ? e.message : 'Unknown error'}`)
   }
 
   // The bytes are kept only when they are all there is; see BgpPathAttribute.
-  return parsed && parsed.type !== 'UNKNOWN'
-    ? { flags, typeCode, typeName, length, parsed }
-    : { flags, typeCode, typeName, length, rawValue, parsed }
+  if (parsed && parsed.type !== 'UNKNOWN') {
+    return { flags, typeCode, typeName, length, parsed }
+  }
+  valueReader.seek(0)
+  return { flags, typeCode, typeName, length, rawValue: valueReader.readBytes(length), parsed }
 }
 
 function parsePathAttributeValue(
   typeCode: number,
-  data: Uint8Array,
+  reader: BinaryReader,
+  length: number,
   warnings: string[],
-  decoding: UpdateDecoding
+  decoding: UpdateDecoding,
+  shared?: SharedDecodedValues
 ): ParsedPathAttribute | undefined {
-  const reader = new BinaryReader(data, false) // BGP uses network byte order (big-endian)
-
   switch (typeCode) {
     case 1: { // ORIGIN
       const originValue = reader.readUint8()
-      const origins = ['IGP', 'EGP', 'INCOMPLETE'] as const
       return {
         type: 'ORIGIN',
-        value: origins[originValue] ?? 'INCOMPLETE',
+        value: ORIGIN_NAMES[originValue] ?? 'INCOMPLETE',
       }
     }
 
@@ -500,7 +558,7 @@ function parsePathAttributeValue(
 
       if (decoding.fourByteAs !== null) return parseAsPath(reader, decoding.fourByteAs)
 
-      const { asSize, ambiguous } = detectAsSize(data)
+      const { asSize, ambiguous } = detectAsSize(reader.peek(length))
       if (ambiguous) {
         warnings.push(
           'AS_PATH fits both 2-byte and 4-byte AS numbers and no OPEN was captured for this ' +
@@ -542,19 +600,19 @@ function parsePathAttributeValue(
     }
 
     case 8: // COMMUNITIES
-      return parseCommunities(reader, data.length)
+      return parseCommunities(reader, length)
 
     case 16: // EXTENDED_COMMUNITIES
-      return { type: 'EXTENDED_COMMUNITIES', communities: parseExtendedCommunities(reader, data.length) }
+      return { type: 'EXTENDED_COMMUNITIES', communities: parseExtendedCommunities(reader, length) }
 
     case 14: // MP_REACH_NLRI
-      return parseMpReachNlri(reader, data.length, warnings, decoding)
+      return parseMpReachNlri(reader, length, warnings, decoding, shared)
 
     case 15: // MP_UNREACH_NLRI
-      return parseMpUnreachNlri(reader, data.length, warnings, decoding)
+      return parseMpUnreachNlri(reader, length, warnings, decoding, shared)
 
     case 32: // LARGE_COMMUNITIES
-      return parseLargeCommunities(reader, data.length)
+      return parseLargeCommunities(reader, length)
 
     default:
       return { type: 'UNKNOWN' }
@@ -607,25 +665,18 @@ function detectAsSize(body: Uint8Array): { asSize: 2 | 4; ambiguous: boolean } {
 function parseAsPath(reader: BinaryReader, is4byte: boolean): ParsedPathAttribute {
   const segments: AsPathSegment[] = []
 
-  const typeNames: Record<number, AsPathSegment['type']> = {
-    1: 'AS_SET',
-    2: 'AS_SEQUENCE',
-    3: 'AS_CONFED_SEQUENCE',
-    4: 'AS_CONFED_SET',
-  }
-
   while (reader.hasMore()) {
     const segType = reader.readUint8()
     const segLength = reader.readUint8()
 
-    const asNumbers: number[] = []
+    const asNumbers = new Array<number>(segLength)
     for (let i = 0; i < segLength; i++) {
-      asNumbers.push(is4byte ? reader.readUint32() : reader.readUint16())
+      asNumbers[i] = is4byte ? reader.readUint32() : reader.readUint16()
     }
 
     segments.push({
-      type: typeNames[segType] ?? 'AS_SEQUENCE',
-      asNumbers: fitted(asNumbers),
+      type: AS_PATH_SEGMENT_NAMES[segType] ?? 'AS_SEQUENCE',
+      asNumbers,
     })
   }
 
@@ -633,51 +684,49 @@ function parseAsPath(reader: BinaryReader, is4byte: boolean): ParsedPathAttribut
 }
 
 function parseCommunities(reader: BinaryReader, length: number): ParsedPathAttribute {
-  const communities: string[] = []
-  const count = length / 4
+  const count = Math.floor(length / 4)
+  const communities = new Array<string>(count)
 
   for (let i = 0; i < count; i++) {
     const value = reader.readUint32()
-    const high = (value >> 16) & 0xffff
-    const low = value & 0xffff
-
     // Well-known communities
     if (value === 0xffffff01) {
-      communities.push('NO_EXPORT')
+      communities[i] = 'NO_EXPORT'
     } else if (value === 0xffffff02) {
-      communities.push('NO_ADVERTISE')
+      communities[i] = 'NO_ADVERTISE'
     } else if (value === 0xffffff03) {
-      communities.push('NO_EXPORT_SUBCONFED')
+      communities[i] = 'NO_EXPORT_SUBCONFED'
     } else if (value === 0xffffff04) {
-      communities.push('NOPEER')
+      communities[i] = 'NOPEER'
     } else {
-      communities.push(`${high}:${low}`)
+      communities[i] = `${(value >>> 16) & 0xffff}:${value & 0xffff}`
     }
   }
 
-  return { type: 'COMMUNITIES', communities: fitted(communities) }
+  return { type: 'COMMUNITIES', communities }
 }
 
 function parseLargeCommunities(reader: BinaryReader, length: number): ParsedPathAttribute {
-  const communities: Array<{ globalAdmin: number; localData1: number; localData2: number }> = []
-  const count = length / 12
+  const count = Math.floor(length / 12)
+  const communities = new Array<{ globalAdmin: number; localData1: number; localData2: number }>(count)
 
   for (let i = 0; i < count; i++) {
-    communities.push({
+    communities[i] = {
       globalAdmin: reader.readUint32(),
       localData1: reader.readUint32(),
       localData2: reader.readUint32(),
-    })
+    }
   }
 
-  return { type: 'LARGE_COMMUNITIES', communities: fitted(communities) }
+  return { type: 'LARGE_COMMUNITIES', communities }
 }
 
 function parseMpReachNlri(
   reader: BinaryReader,
   _length: number,
   warnings: string[],
-  decoding: UpdateDecoding
+  decoding: UpdateDecoding,
+  shared?: SharedDecodedValues
 ): ParsedPathAttribute {
   const afi = reader.readUint16()
   const safi = reader.readUint8()
@@ -716,11 +765,8 @@ function parseMpReachNlri(
   // left room for half as many again in every MP_REACH_NLRI.
   const nlri: BgpPrefix[] =
     safi === SAFI_EVPN
-      ? evpnPrefixes(reader, reader.remaining(), warnings)
-      : parsePrefixes(reader, reader.remaining(), warnings, {
-          afi,
-          addPath: negotiatedAddPath(decoding, afi, safi),
-        })
+      ? parseEvpnPrefixes(reader, reader.remaining(), warnings, shared)
+      : parsePrefixes(reader, reader.remaining(), warnings, afi, negotiatedAddPath(decoding, afi, safi), shared)
 
   return {
     type: 'MP_REACH_NLRI',
@@ -737,18 +783,16 @@ function parseMpUnreachNlri(
   reader: BinaryReader,
   _length: number,
   warnings: string[],
-  decoding: UpdateDecoding
+  decoding: UpdateDecoding,
+  shared?: SharedDecodedValues
 ): ParsedPathAttribute {
   const afi = reader.readUint16()
   const safi = reader.readUint8()
 
   const withdrawnRoutes =
     safi === SAFI_EVPN
-      ? evpnPrefixes(reader, reader.remaining(), warnings)
-      : parsePrefixes(reader, reader.remaining(), warnings, {
-          afi,
-          addPath: negotiatedAddPath(decoding, afi, safi),
-        })
+      ? parseEvpnPrefixes(reader, reader.remaining(), warnings, shared)
+      : parsePrefixes(reader, reader.remaining(), warnings, afi, negotiatedAddPath(decoding, afi, safi), shared)
 
   return {
     type: 'MP_UNREACH_NLRI',

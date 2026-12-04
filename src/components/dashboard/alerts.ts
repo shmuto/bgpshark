@@ -21,8 +21,8 @@ import type {
 import { endOfRibMarker } from '../../lib/bgp/update'
 import { peeringKey } from '../../lib/bgp/peering'
 import type { GenericPacket } from '../../lib/pcap'
-import { prefixStatsFor, prefixStatsForAsync, type PrefixEvent, type PrefixStats } from '../../lib/bgp/prefix-stats'
-import { pauseAt, runInSlices, runToEnd, type Sliced } from '../../lib/sliced'
+import { prefixStatsFor, prefixStatsForAsync, type PrefixStats, type RouteHistory } from '../../lib/bgp/prefix-stats'
+import { PAUSE_EVERY, pauseAt, runInSlices, runToEnd, type Sliced } from '../../lib/sliced'
 import type { DashboardAlert } from './types'
 import { formatAsPath } from '../../lib/bgp/as-path-display'
 import { getMessages, type Locale } from '../../i18n/locale'
@@ -89,44 +89,44 @@ interface NotificationGroup {
  * its AS is wrong is a different fault from B telling A the same thing, and the
  * row names a direction.
  */
-function* groupNotifications(packets: BgpPacket[], locale: Locale): Sliced<DashboardAlert[]> {
-  const t = getMessages(locale).alerts
-  const groups = new Map<string, NotificationGroup>()
-
-  for (let packetIndex = 0; packetIndex < packets.length; packetIndex++) {
-    if (pauseAt(packetIndex)) yield
-    const packet = packets[packetIndex]
-    for (const msg of packet.messages) {
-      if (msg.type !== 'NOTIFICATION') continue
-      const notif = msg as BgpNotificationMessage
-      const key = `${packet.srcIp}|${packet.dstIp}|${notif.errorCode}|${notif.errorSubcode}`
-      const group = groups.get(key)
-      if (!group) {
-        groups.set(key, {
-          title: t.notifTitle(notif.errorCodeName, notif.errorSubcodeName),
-          routine: isRoutineNotification(notif),
-          errorCode: notif.errorCode,
-          errorSubcode: notif.errorSubcode,
-          srcIp: packet.srcIp,
-          dstIp: packet.dstIp,
-          first: packet.timestamp,
-          last: packet.timestamp,
-          firstPacketIndex: packetIndex,
-          count: 1,
-        })
-        continue
-      }
-      group.count++
-      // Captures are usually in time order, but a merged or reordered one is
-      // not, and the row promises the earliest occurrence.
-      if (packet.timestamp < group.first) {
-        group.first = packet.timestamp
-        group.firstPacketIndex = packetIndex
-      }
-      if (packet.timestamp > group.last) group.last = packet.timestamp
-    }
+function recordNotification(
+  groups: Map<string, NotificationGroup>,
+  packet: BgpPacket,
+  packetIndex: number,
+  notif: BgpNotificationMessage,
+  t: ReturnType<typeof getMessages>['alerts']
+): void {
+  const key = `${packet.srcIp}|${packet.dstIp}|${notif.errorCode}|${notif.errorSubcode}`
+  const group = groups.get(key)
+  if (!group) {
+    groups.set(key, {
+      title: t.notifTitle(notif.errorCodeName, notif.errorSubcodeName),
+      routine: isRoutineNotification(notif),
+      errorCode: notif.errorCode,
+      errorSubcode: notif.errorSubcode,
+      srcIp: packet.srcIp,
+      dstIp: packet.dstIp,
+      first: packet.timestamp,
+      last: packet.timestamp,
+      firstPacketIndex: packetIndex,
+      count: 1,
+    })
+    return
   }
+  group.count++
+  // Captures are usually in time order, but a merged or reordered one is
+  // not, and the row promises the earliest occurrence.
+  if (packet.timestamp < group.first) {
+    group.first = packet.timestamp
+    group.firstPacketIndex = packetIndex
+  }
+  if (packet.timestamp > group.last) group.last = packet.timestamp
+}
 
+function notificationAlertsFromGroups(
+  groups: Map<string, NotificationGroup>,
+  t: ReturnType<typeof getMessages>['alerts']
+): DashboardAlert[] {
   return Array.from(groups.values()).map((group) => ({
     id: `notif-${group.firstPacketIndex}`,
     rule: 'notification' as const,
@@ -169,63 +169,147 @@ interface PathChange {
  * Path Identifiers are kept apart because several paths from one peer is what
  * ADD-PATH is for.
  */
-function* asPathChange(stat: PrefixStats): Sliced<PathChange | null> {
-  // Read off the history's columns rather than its events: this runs over
-  // every announcement in the capture.
-  const history = stat.history
+const MAX_LINEAR_SESSIONS = 8
 
-  // Nearly every route is announced by one peer with one path, or by several
-  // that each keep to theirs. Settle the commonest case — every announcement
-  // the same session, path and AS_PATH — without building a key per event. The
-  // decoder shares AS_PATH text between repeats, so the comparison is almost
-  // always of one string with itself.
+function recordSessionPath(
+  sessions: PathChange[],
+  byKey: Map<string, PathChange> | null,
+  source: string,
+  destination: string,
+  pathId: number | undefined,
+  asPath: string
+): Map<string, PathChange> | null {
+  let entry: PathChange | undefined
+  if (byKey) {
+    const session = `${source}>${destination}`
+    const key = pathId === undefined ? session : `${session}|${pathId}`
+    entry = byKey.get(key)
+    if (!entry) {
+      entry = { source, destination, pathId, paths: [asPath] }
+      sessions.push(entry)
+      byKey.set(key, entry)
+      return byKey
+    }
+  } else {
+    for (let i = 0; i < sessions.length; i++) {
+      const candidate = sessions[i]
+      if (candidate.source === source && candidate.destination === destination && candidate.pathId === pathId) {
+        entry = candidate
+        break
+      }
+    }
+    if (!entry) {
+      entry = { source, destination, pathId, paths: [asPath] }
+      sessions.push(entry)
+      if (sessions.length > MAX_LINEAR_SESSIONS) {
+        const map = new Map<string, PathChange>()
+        for (const item of sessions) {
+          const s = `${item.source}>${item.destination}`
+          map.set(item.pathId === undefined ? s : `${s}|${item.pathId}`, item)
+        }
+        return map
+      }
+      return null
+    }
+  }
+  if (!entry.paths.includes(asPath)) entry.paths.push(asPath)
+  return byKey
+}
+
+function worstPathChange(sessions: PathChange[]): PathChange | null {
+  let worst: PathChange | null = null
+  for (let i = 0; i < sessions.length; i++) {
+    const entry = sessions[i]
+    if (entry.paths.length > 1 && (!worst || entry.paths.length > worst.paths.length)) worst = entry
+  }
+  return worst
+}
+
+/** Non-generator fast path for routes whose history fits inside one pause window. */
+function asPathChangeShort(history: RouteHistory): PathChange | null {
+  const len = history.length
   let firstAt = -1
+  let firstAsPath: string | undefined
   let mixed = false
-  for (let index = 0; index < history.length; index++) {
-    if (pauseAt(index)) yield
+  for (let index = 0; index < len; index++) {
     const asPath = history.asPath(index)
     if (asPath === undefined) continue
     if (firstAt < 0) {
       firstAt = index
+      firstAsPath = asPath
       continue
     }
-    if (
-      asPath !== history.asPath(firstAt) ||
-      history.source(index) !== history.source(firstAt) ||
-      history.destination(index) !== history.destination(firstAt) ||
-      history.pathId(index) !== history.pathId(firstAt)
-    ) {
+    // If every announcement carries the same AS_PATH — even across different
+    // sessions — no single session can have announced two distinct paths.
+    if (asPath !== firstAsPath) {
       mixed = true
       break
     }
   }
   if (!mixed) return null
 
-  const bySession = new Map<string, PathChange>()
-  for (let index = firstAt; index < history.length; index++) {
+  const sessions: PathChange[] = []
+  let byKey: Map<string, PathChange> | null = null
+  for (let index = firstAt; index < len; index++) {
+    const asPath = history.asPath(index)
+    if (asPath === undefined) continue
+    byKey = recordSessionPath(
+      sessions,
+      byKey,
+      history.source(index),
+      history.destination(index),
+      history.pathId(index),
+      asPath
+    )
+  }
+  return worstPathChange(sessions)
+}
+
+function* asPathChange(history: RouteHistory): Sliced<PathChange | null> {
+  // Read off the history's columns rather than its events: this runs over
+  // every announcement in the capture.
+  const len = history.length
+
+  // Nearly every route is announced with one path across the capture. If every
+  // announcement carries the same AS_PATH — even across multiple sessions — no
+  // single session can have changed its path, so we settle without tracking
+  // sessions at all.
+  let firstAt = -1
+  let firstAsPath: string | undefined
+  let mixed = false
+  for (let index = 0; index < len; index++) {
     if (pauseAt(index)) yield
     const asPath = history.asPath(index)
     if (asPath === undefined) continue
-    const source = history.source(index)
-    const destination = history.destination(index)
-    const pathId = history.pathId(index)
-    // An address never contains `>` or `|`, so neither part of the key can
-    // run into the next.
-    const session = `${source}>${destination}`
-    const key = pathId === undefined ? session : `${session}|${pathId}`
-    let entry = bySession.get(key)
-    if (!entry) {
-      entry = { source, destination, pathId, paths: [] }
-      bySession.set(key, entry)
+    if (firstAt < 0) {
+      firstAt = index
+      firstAsPath = asPath
+      continue
     }
-    if (!entry.paths.includes(asPath)) entry.paths.push(asPath)
+    if (asPath !== firstAsPath) {
+      mixed = true
+      break
+    }
+  }
+  if (!mixed) return null
+
+  const sessions: PathChange[] = []
+  let byKey: Map<string, PathChange> | null = null
+  for (let index = firstAt; index < len; index++) {
+    if (pauseAt(index)) yield
+    const asPath = history.asPath(index)
+    if (asPath === undefined) continue
+    byKey = recordSessionPath(
+      sessions,
+      byKey,
+      history.source(index),
+      history.destination(index),
+      history.pathId(index),
+      asPath
+    )
   }
 
-  let worst: PathChange | null = null
-  for (const entry of bySession.values()) {
-    if (entry.paths.length > 1 && (!worst || entry.paths.length > worst.paths.length)) worst = entry
-  }
-  return worst
+  return worstPathChange(sessions)
 }
 
 function describeAsPath(path: string, locale: Locale): string {
@@ -341,7 +425,11 @@ function* computeRouteAlerts(stats: PrefixStats[], locale: Locale): Sliced<Dashb
   for (let index = 0; index < stats.length; index++) {
     if (pauseAt(index)) yield
     const stat = stats[index]
-    const change = yield* asPathChange(stat)
+    // Fewer than two announcements cannot produce two distinct AS_PATHs.
+    if (stat.announced < 2) continue
+    const history = stat.history
+    const change =
+      history.length < PAUSE_EVERY ? asPathChangeShort(history) : yield* asPathChange(history)
     if (change === null) continue
     repaths += change.paths.length
     repathed.offer({ stat, change })
@@ -386,30 +474,53 @@ function* computeRouteAlerts(stats: PrefixStats[], locale: Locale): Sliced<Dashb
   // moving. Comparing AS_PATHs only within a peer (above) no longer sees that,
   // and "AS_PATH changed" was never the right name for it anyway: the fact
   // worth a row is which leaf the MAC was behind, and which it is behind now.
-  const moved: { stat: PrefixStats; announcements: PrefixEvent[]; moves: PrefixEvent[] }[] = []
+  const moved = new Leaders<{
+    stat: PrefixStats
+    moveCount: number
+    firstSource: string
+    firstMoveIndex: number
+    lastMoveSource: string
+  }>(ROUTE_ALERT_LIMIT, (a, b) => b.moveCount - a.moveCount || b.stat.lastSeenMs - a.stat.lastSeenMs)
   for (let index = 0; index < stats.length; index++) {
     if (pauseAt(index)) yield
     const stat = stats[index]
-    if (!stat.key.startsWith('[2] ')) continue
-    const announcements = stat.history.events().filter((event) => event.action === 'announce')
-    const moves = announcements.filter((event, i) => i > 0 && event.source !== announcements[i - 1].source)
-    if (moves.length > 0) moved.push({ stat, announcements, moves })
+    if (stat.announced < 2 || !stat.key.startsWith('[2] ')) continue
+    const history = stat.history
+    let firstSource: string | undefined
+    let prevSource: string | undefined
+    let firstMoveIndex = -1
+    let lastMoveSource = ''
+    let moveCount = 0
+    for (let i = 0; i < history.length; i++) {
+      if (!history.isAnnounce(i)) continue
+      const source = history.source(i)
+      if (prevSource === undefined) {
+        firstSource = source
+      } else if (source !== prevSource) {
+        if (firstMoveIndex < 0) firstMoveIndex = i
+        lastMoveSource = source
+        moveCount++
+      }
+      prevSource = source
+    }
+    if (moveCount > 0 && firstSource !== undefined) {
+      moved.offer({ stat, moveCount, firstSource, firstMoveIndex, lastMoveSource })
+    }
   }
-  moved.sort((a, b) => b.moves.length - a.moves.length || b.stat.lastSeenMs - a.stat.lastSeenMs)
 
-  for (const { stat, announcements, moves } of moved.slice(0, ROUTE_ALERT_LIMIT)) {
-    const last = moves[moves.length - 1]
+  for (const { stat, moveCount, firstSource, firstMoveIndex, lastMoveSource } of moved.top) {
+    const history = stat.history
     const mac = stat.key.match(/[0-9a-f]{2}(?::[0-9a-f]{2}){5}/i)?.[0]
     alerts.push({
       id: `route-macmove-${stat.key}`,
       rule: 'route-macmove',
       severity: 'warning',
       title: t.macMovedTitle(stat.key),
-      detail: `${announcements[0].source} → ${last.source}`,
-      timestamp: moves[0].timestamp,
+      detail: `${firstSource} → ${lastMoveSource}`,
+      timestamp: history.timestamp(firstMoveIndex),
       filter: mac ? `mac = ${mac}` : `prefix = ${stat.key}`,
-      packetIndex: moves[0].packetIndex,
-      count: moves.length,
+      packetIndex: history.packetIndex(firstMoveIndex),
+      count: moveCount,
     })
   }
 
@@ -431,6 +542,13 @@ function* computeRouteAlerts(stats: PrefixStats[], locale: Locale): Sliced<Dashb
   return alerts
 }
 
+interface WithdrawEvent {
+  timestamp: Date
+  ms: number
+  count: number
+  packetIndex: number
+}
+
 /**
  * What the two ends of one TCP peering contributed, which is all the
  * establishment rules below need to know.
@@ -438,8 +556,11 @@ function* computeRouteAlerts(stats: PrefixStats[], locale: Locale): Sliced<Dashb
 interface PairFacts {
   ipA: string
   ipB: string
-  /** Distinct `src>dst` strings seen at the TCP layer. One means half a story. */
-  directions: Set<string>
+  /**
+   * Bitmask of directions seen at the TCP layer: bit 1 for `ipA -> ipB`,
+   * bit 2 for `ipB -> ipA`. A single bit set means half a story.
+   */
+  directionBits: number
   /** SYN-ACKs, i.e. times the far end accepted a connection on port 179. */
   accepted: number
   /** Addresses that sent at least one BGP message. */
@@ -447,56 +568,6 @@ interface PairFacts {
   /** Index into the BGP packet array, for the "View →" link. */
   firstBgpIndex?: number
   firstSeen: Date | null
-}
-
-function* collectPairFacts(
-  packets: BgpPacket[],
-  allPackets: GenericPacket[]
-): Sliced<Map<string, PairFacts>> {
-  const pairs = new Map<string, PairFacts>()
-
-  const factsFor = (src: string, dst: string): PairFacts => {
-    const key = sortedPairKey(src, dst)
-    let facts = pairs.get(key)
-    if (!facts) {
-      const [ipA, ipB] = key.split('|')
-      facts = {
-        ipA,
-        ipB,
-        directions: new Set(),
-        accepted: 0,
-        bgpSenders: new Set(),
-        firstSeen: null,
-      }
-      pairs.set(key, facts)
-    }
-    return facts
-  }
-
-  for (let frameIndex = 0; frameIndex < allPackets.length; frameIndex++) {
-    if (pauseAt(frameIndex)) yield
-    const packet = allPackets[frameIndex]
-    if (packet.protocol !== 'TCP') continue
-    if (packet.srcPort !== 179 && packet.dstPort !== 179) continue
-
-    const facts = factsFor(packet.srcIp, packet.dstIp)
-    facts.directions.add(`${packet.srcIp}>${packet.dstIp}`)
-    // A SYN-ACK is the far end saying "something is listening here". It is the
-    // fact that separates "nothing answers" from "answered, then said nothing".
-    if (packet.tcpFlags?.syn && packet.tcpFlags.ack) facts.accepted++
-    if (!facts.firstSeen || packet.timestamp < facts.firstSeen) facts.firstSeen = packet.timestamp
-  }
-
-  for (let packetIndex = 0; packetIndex < packets.length; packetIndex++) {
-    if (pauseAt(packetIndex)) yield
-    const packet = packets[packetIndex]
-    if (packet.messages.length === 0) continue
-    const facts = factsFor(packet.srcIp, packet.dstIp)
-    facts.bgpSenders.add(packet.srcIp)
-    if (facts.firstBgpIndex === undefined) facts.firstBgpIndex = packetIndex
-  }
-
-  return pairs
 }
 
 /**
@@ -508,27 +579,26 @@ function* collectPairFacts(
  * capture was taken on one router, and is why a capture of a session that
  * never came up used to be summarised as "every session looks healthy".
  */
-function* computeSessionSetupAlerts(
-  packets: BgpPacket[],
-  allPackets: GenericPacket[],
+function computeSessionSetupAlerts(
+  pairs: Map<string, PairFacts>,
   locale: Locale
-): Sliced<DashboardAlert[]> {
+): DashboardAlert[] {
   const t = getMessages(locale).alerts
   const alerts: DashboardAlert[] = []
 
-  for (const facts of (yield* collectPairFacts(packets, allPackets)).values()) {
+  for (const facts of pairs.values()) {
     const { ipA, ipB } = facts
 
     // Only one direction. Either the capture caught one leg, or the peer's
     // packets are not arriving — an outage, not a capture problem. Nothing in
     // the file distinguishes them, so the row must not claim to.
-    if (facts.directions.size === 1) {
-      const [only] = facts.directions
-      const [from] = only.split('>')
+    if (facts.directionBits === 1 || facts.directionBits === 2) {
+      const from = facts.directionBits === 1 ? ipA : ipB
+      const pairKey = sortedPairKey(ipA, ipB)
       alerts.push({
-        id: `one-direction-${sortedPairKey(ipA, ipB)}`,
+        id: `one-direction-${pairKey}`,
         rule: 'one-direction',
-        peering: sortedPairKey(ipA, ipB),
+        peering: pairKey,
         severity: 'critical',
         title: t.oneDirectionTitle,
         detail: t.oneDirectionDetail(ipA, ipB, from),
@@ -549,10 +619,11 @@ function* computeSessionSetupAlerts(
     if (facts.accepted > 0 && facts.bgpSenders.size === 1) {
       const [speaker] = facts.bgpSenders
       const silent = speaker === ipA ? ipB : ipA
+      const pairKey = sortedPairKey(ipA, ipB)
       alerts.push({
-        id: `no-reply-${sortedPairKey(ipA, ipB)}`,
+        id: `no-reply-${pairKey}`,
         rule: 'no-reply',
-        peering: sortedPairKey(ipA, ipB),
+        peering: pairKey,
         severity: 'critical',
         title: t.noReplyTitle(silent),
         detail: t.noReplyDetail(facts.accepted, speaker, silent),
@@ -610,17 +681,151 @@ function newConnection(): Connection {
   return { bgpSenders: new Set(), sawNotification: false, opens: [], endOfRib: [] }
 }
 
-function* splitIntoConnections(
-  frames: GenericPacket[],
-  bgpByFrame: Map<number, BgpPacket>,
-  indexByFrame: Map<number, number>
-): Sliced<Connection[]> {
-  const connections: Connection[] = []
-  let current: Connection | null = null
+interface CaptureFacts {
+  byPeering: Map<string, Connection[]>
+  pairs: Map<string, PairFacts>
+  notifGroups: Map<string, NotificationGroup>
+  opensByPair: Map<string, { timestamp: Date; packetIndex: number }[]>
+  withdrawEvents: WithdrawEvent[]
+}
 
-  for (let index = 0; index < frames.length; index++) {
+/**
+ * Single pass over `packets` and single streaming pass over `allPackets` to
+ * feed every packet- and frame-level rule: connections (shared by silent
+ * teardown and graceful restart), session setup pair facts, NOTIFICATION
+ * groups, OPEN counts, and withdrawal events.
+ *
+ * Matching each port-179 frame to its decoded `BgpPacket` uses a two-pointer
+ * merge when both arrays are in `frameIndex` order (true for every parsed
+ * capture), avoiding two multi-million-entry lookup Maps; out-of-order inputs
+ * fall back lazily to one `frameIndex -> packetIndex` Map.
+ */
+function* collectCaptureFacts(
+  packets: BgpPacket[],
+  allPackets: GenericPacket[],
+  t: ReturnType<typeof getMessages>['alerts']
+): Sliced<CaptureFacts> {
+  const byPeering = new Map<string, Connection[]>()
+  const pairs = new Map<string, PairFacts>()
+  const notifGroups = new Map<string, NotificationGroup>()
+  const opensByPair = new Map<string, { timestamp: Date; packetIndex: number }[]>()
+  const withdrawEvents: WithdrawEvent[] = []
+
+  const getOrCreatePair = (key: string, src: string, dst: string): PairFacts => {
+    let facts = pairs.get(key)
+    if (!facts) {
+      const ipA = src < dst ? src : dst
+      const ipB = src < dst ? dst : src
+      facts = {
+        ipA,
+        ipB,
+        directionBits: 0,
+        accepted: 0,
+        bgpSenders: new Set(),
+        firstSeen: null,
+      }
+      pairs.set(key, facts)
+    }
+    return facts
+  }
+
+  // Pass 1: all BGP packets — notifications, OPENs, withdrawals, BGP senders,
+  // and whether `frameIndex` is strictly increasing for the two-pointer join.
+  let framesStrictlyIncreasing = true
+  let lastPktSrc: string | null = null
+  let lastPktDst: string | null = null
+  let lastPktKey = ''
+  let lastPktPair: PairFacts | null = null
+  for (let packetIndex = 0; packetIndex < packets.length; packetIndex++) {
+    if (pauseAt(packetIndex)) yield
+    const packet = packets[packetIndex]
+    if (packetIndex > 0 && packet.frameIndex <= packets[packetIndex - 1].frameIndex) {
+      framesStrictlyIncreasing = false
+    }
+
+    if (packet.srcIp !== lastPktSrc || packet.dstIp !== lastPktDst) {
+      lastPktSrc = packet.srcIp
+      lastPktDst = packet.dstIp
+      lastPktKey = sortedPairKey(lastPktSrc, lastPktDst)
+      lastPktPair = null
+    }
+
+    const messages = packet.messages
+    if (messages.length === 0) continue
+
+    if (!lastPktPair) lastPktPair = getOrCreatePair(lastPktKey, packet.srcIp, packet.dstIp)
+    lastPktPair.bgpSenders.add(packet.srcIp)
+    if (lastPktPair.firstBgpIndex === undefined) lastPktPair.firstBgpIndex = packetIndex
+
+    for (let m = 0; m < messages.length; m++) {
+      const msg = messages[m]
+      if (msg.type === 'UPDATE') {
+        const count = getWithdrawnCount(msg as BgpUpdateMessage)
+        if (count > 0) {
+          withdrawEvents.push({
+            timestamp: packet.timestamp,
+            ms: packet.timestamp.getTime(),
+            count,
+            packetIndex,
+          })
+        }
+      } else if (msg.type === 'NOTIFICATION') {
+        recordNotification(notifGroups, packet, packetIndex, msg as BgpNotificationMessage, t)
+      } else if (msg.type === 'OPEN') {
+        let opens = opensByPair.get(lastPktKey)
+        if (!opens) {
+          opens = []
+          opensByPair.set(lastPktKey, opens)
+        }
+        opens.push({ timestamp: packet.timestamp, packetIndex })
+      }
+    }
+  }
+
+  // Pass 2: all TCP port-179 frames — pair facts and streaming TCP connections.
+  let bgpCursor = 0
+  let prevFrameIndex = -Infinity
+  let indexByFrame: Map<number, number> | null = null
+  const ensureIndexMap = (): Map<number, number> => {
+    if (!indexByFrame) {
+      indexByFrame = new Map<number, number>()
+      for (let i = 0; i < packets.length; i++) indexByFrame.set(packets[i].frameIndex, i)
+    }
+    return indexByFrame
+  }
+
+  let lastSrc: string | null = null
+  let lastDst: string | null = null
+  let lastPair: PairFacts | null = null
+  let lastConnections: Connection[] | null = null
+  for (let index = 0; index < allPackets.length; index++) {
     if (pauseAt(index)) yield
-    const frame = frames[index]
+    const frame = allPackets[index]
+    if (frame.protocol !== 'TCP') continue
+    if (frame.srcPort !== 179 && frame.dstPort !== 179) continue
+
+    if (frame.srcIp !== lastSrc || frame.dstIp !== lastDst) {
+      lastSrc = frame.srcIp
+      lastDst = frame.dstIp
+      const key = sortedPairKey(lastSrc, lastDst)
+      lastPair = getOrCreatePair(key, lastSrc, lastDst)
+      let conns = byPeering.get(key)
+      if (!conns) {
+        conns = []
+        byPeering.set(key, conns)
+      }
+      lastConnections = conns
+    }
+
+    const facts = lastPair!
+    facts.directionBits |= frame.srcIp === facts.ipA ? 1 : 2
+    // A SYN-ACK is the far end saying "something is listening here". It is the
+    // fact that separates "nothing answers" from "answered, then said nothing".
+    if (frame.tcpFlags?.syn && frame.tcpFlags.ack) facts.accepted++
+    if (!facts.firstSeen || frame.timestamp < facts.firstSeen) facts.firstSeen = frame.timestamp
+
+    const connections = lastConnections!
+    let current = connections.length > 0 ? connections[connections.length - 1] : null
     // A bare SYN opens a connection; a SYN-ACK is the answer to one and must
     // not start a second, or every handshake would be split down the middle.
     if (frame.tcpFlags?.syn && !frame.tcpFlags.ack) {
@@ -635,26 +840,43 @@ function* splitIntoConnections(
       connections.push(current)
     }
 
-    const bgp = bgpByFrame.get(frame.frameIndex)
-    if (bgp && bgp.messages.length > 0) {
-      current.bgpSenders.add(frame.srcIp)
-      if (bgp.messages.some((message) => message.type === 'NOTIFICATION')) {
-        current.sawNotification = true
-      }
-      for (const message of bgp.messages) {
-        if (message.type === 'OPEN') {
-          const capability = (message as BgpOpenMessage).capabilities?.find(
-            (entry) => entry.parsed?.type === 'GRACEFUL_RESTART'
-          )
-          current.opens.push({
-            src: bgp.srcIp,
-            timestamp: bgp.timestamp,
-            packetIndex: indexByFrame.get(frame.frameIndex) ?? 0,
-            gracefulRestart: capability?.parsed as GracefulRestartCapability | undefined,
-          })
+    let matchIndex = -1
+    if (framesStrictlyIncreasing && indexByFrame === null) {
+      if (frame.frameIndex < prevFrameIndex) {
+        matchIndex = ensureIndexMap().get(frame.frameIndex) ?? -1
+      } else {
+        prevFrameIndex = frame.frameIndex
+        while (bgpCursor < packets.length && packets[bgpCursor].frameIndex < frame.frameIndex) bgpCursor++
+        if (bgpCursor < packets.length && packets[bgpCursor].frameIndex === frame.frameIndex) {
+          matchIndex = bgpCursor
         }
-        if (message.type === 'UPDATE' && endOfRibMarker(message as BgpUpdateMessage)) {
-          current.endOfRib.push({ src: bgp.srcIp, timestamp: bgp.timestamp })
+      }
+    } else {
+      matchIndex = ensureIndexMap().get(frame.frameIndex) ?? -1
+    }
+
+    if (matchIndex >= 0) {
+      const bgp = packets[matchIndex]
+      const messages = bgp.messages
+      if (messages.length > 0) {
+        current.bgpSenders.add(frame.srcIp)
+        for (let m = 0; m < messages.length; m++) {
+          const message = messages[m]
+          if (message.type === 'NOTIFICATION') {
+            current.sawNotification = true
+          } else if (message.type === 'OPEN') {
+            const capability = (message as BgpOpenMessage).capabilities?.find(
+              (entry) => entry.parsed?.type === 'GRACEFUL_RESTART'
+            )
+            current.opens.push({
+              src: bgp.srcIp,
+              timestamp: bgp.timestamp,
+              packetIndex: matchIndex,
+              gracefulRestart: capability?.parsed as GracefulRestartCapability | undefined,
+            })
+          } else if (message.type === 'UPDATE' && endOfRibMarker(message as BgpUpdateMessage)) {
+            current.endOfRib.push({ src: bgp.srcIp, timestamp: bgp.timestamp })
+          }
         }
       }
     }
@@ -674,62 +896,7 @@ function* splitIntoConnections(
     }
   }
 
-  return connections
-}
-
-/**
- * A session that went down with nothing at the BGP layer recording it.
- *
- * A BGP speaker that meant to go away sends a Cease first, so a connection that
- * carried BGP and then ended in RST or FIN with no NOTIFICATION on it is a
- * teardown nobody explained — a middlebox, an idle timeout, a stack out of
- * sockets. The evidence is already in the capture as an `[AR]` or an `[F]`, but
- * only under **All Packets**, which is why these rows carry the reader there.
- *
- * Both shapes count. A firewall closes an idle session with FIN as readily as
- * it resets it, and treating only RST as suspicious would miss half of
- * `s11-silent-teardown` — which holds one of each precisely so that a rule
- * looking for resets alone fails a test rather than shipping.
- */
-/**
- * Every peering's connections, in order.
- *
- * Computed once and read by both the teardown rule and the graceful-restart
- * rule, which have to agree about what a connection is: the second explains
- * exactly the teardowns the first would otherwise report, and two different
- * ideas of where one connection ends and the next begins would leave rows
- * contradicting each other on the same capture.
- */
-function* connectionsByPeering(
-  packets: BgpPacket[],
-  allPackets: GenericPacket[]
-): Sliced<Map<string, Connection[]>> {
-  const bgpByFrame = new Map<number, BgpPacket>()
-  const indexByFrame = new Map<number, number>()
-  for (let packetIndex = 0; packetIndex < packets.length; packetIndex++) {
-    if (pauseAt(packetIndex)) yield
-    const packet = packets[packetIndex]
-    bgpByFrame.set(packet.frameIndex, packet)
-    indexByFrame.set(packet.frameIndex, packetIndex)
-  }
-
-  const framesByPair = new Map<string, GenericPacket[]>()
-  for (let index = 0; index < allPackets.length; index++) {
-    if (pauseAt(index)) yield
-    const frame = allPackets[index]
-    if (frame.protocol !== 'TCP') continue
-    if (frame.srcPort !== 179 && frame.dstPort !== 179) continue
-    const key = sortedPairKey(frame.srcIp, frame.dstIp)
-    const frames = framesByPair.get(key)
-    if (frames) frames.push(frame)
-    else framesByPair.set(key, [frame])
-  }
-
-  const byPeering = new Map<string, Connection[]>()
-  for (const [key, frames] of framesByPair) {
-    byPeering.set(key, yield* splitIntoConnections(frames, bgpByFrame, indexByFrame))
-  }
-  return byPeering
+  return { byPeering, pairs, notifGroups, opensByPair, withdrawEvents }
 }
 
 /**
@@ -993,27 +1160,20 @@ function* alertsWork(
 ): Sliced<DashboardAlert[]> {
   const t = getMessages(locale).alerts
   const alerts: DashboardAlert[] = []
-  const byPeering = yield* connectionsByPeering(packets, allPackets)
+  const { byPeering, pairs, notifGroups, opensByPair, withdrawEvents } = yield* collectCaptureFacts(
+    packets,
+    allPackets,
+    t
+  )
 
-  alerts.push(...(yield* computeSessionSetupAlerts(packets, allPackets, locale)))
+  alerts.push(...computeSessionSetupAlerts(pairs, locale))
   alerts.push(...computeSilentTeardownAlerts(byPeering, locale))
   alerts.push(...computeGracefulRestartAlerts(byPeering, locale))
 
   // 1. NOTIFICATIONs, one row per repeated fault rather than per packet.
-  alerts.push(...(yield* groupNotifications(packets, locale)))
+  alerts.push(...notificationAlertsFromGroups(notifGroups, t))
 
   // 2. Flapping sessions: repeated OPEN exchanges between the same peer pair.
-  const opensByPair = new Map<string, { timestamp: Date; packetIndex: number }[]>()
-  for (let packetIndex = 0; packetIndex < packets.length; packetIndex++) {
-    if (pauseAt(packetIndex)) yield
-    const packet = packets[packetIndex]
-    for (const msg of packet.messages) {
-      if (msg.type !== 'OPEN') continue
-      const key = sortedPairKey(packet.srcIp, packet.dstIp)
-      if (!opensByPair.has(key)) opensByPair.set(key, [])
-      opensByPair.get(key)!.push({ timestamp: packet.timestamp, packetIndex })
-    }
-  }
   for (const [key, opens] of opensByPair) {
     if (opens.length < FLAP_OPEN_THRESHOLD) continue
 
@@ -1042,7 +1202,7 @@ function* alertsWork(
   }
 
   // 3–4. Withdrawal bursts and route-level findings, which no one session owns.
-  alerts.push(...(yield* computeCaptureWideAlerts(packets, locale)))
+  alerts.push(...(yield* computeCaptureWideAlerts(packets, locale, withdrawEvents)))
 
   return sortAlerts(alerts)
 }
@@ -1081,33 +1241,57 @@ const CAPTURE_WIDE_RULES = new Set<DashboardAlert['rule']>([
  * scope cannot filter them; `scopeAlerts` reruns this over the session's own
  * packets instead.
  */
-function* computeCaptureWideAlerts(packets: BgpPacket[], locale: Locale): Sliced<DashboardAlert[]> {
+function* computeCaptureWideAlerts(
+  packets: BgpPacket[],
+  locale: Locale,
+  precollectedWithdraws?: WithdrawEvent[]
+): Sliced<DashboardAlert[]> {
   const t = getMessages(locale).alerts
   const alerts: DashboardAlert[] = []
 
   // Bursts of withdrawn prefixes within a short time window.
-  const withdrawEvents: { timestamp: Date; count: number; packetIndex: number }[] = []
-  for (let packetIndex = 0; packetIndex < packets.length; packetIndex++) {
-    if (pauseAt(packetIndex)) yield
-    const packet = packets[packetIndex]
-    for (const msg of packet.messages) {
-      if (msg.type !== 'UPDATE') continue
-      const count = getWithdrawnCount(msg as BgpUpdateMessage)
-      if (count > 0) withdrawEvents.push({ timestamp: packet.timestamp, count, packetIndex })
+  let withdrawEvents: WithdrawEvent[]
+  if (precollectedWithdraws) {
+    withdrawEvents = precollectedWithdraws
+  } else {
+    withdrawEvents = []
+    for (let packetIndex = 0; packetIndex < packets.length; packetIndex++) {
+      if (pauseAt(packetIndex)) yield
+      const packet = packets[packetIndex]
+      for (const msg of packet.messages) {
+        if (msg.type !== 'UPDATE') continue
+        const count = getWithdrawnCount(msg as BgpUpdateMessage)
+        if (count > 0) {
+          withdrawEvents.push({
+            timestamp: packet.timestamp,
+            ms: packet.timestamp.getTime(),
+            count,
+            packetIndex,
+          })
+        }
+      }
     }
   }
-  withdrawEvents.sort((a, b) => a.timestamp.getTime() - b.timestamp.getTime())
+
+  let sorted = true
+  for (let i = 1; i < withdrawEvents.length; i++) {
+    if (withdrawEvents[i].ms < withdrawEvents[i - 1].ms) {
+      sorted = false
+      break
+    }
+  }
+  if (!sorted) withdrawEvents.sort((a, b) => a.ms - b.ms)
 
   let cursor = 0
+  let windowEnd = 0
+  let windowTotal = 0
   let windows = 0
   while (cursor < withdrawEvents.length) {
     if (pauseAt(windows++)) yield
-    const windowStartTime = withdrawEvents[cursor].timestamp.getTime()
-    let windowEnd = cursor
-    let windowTotal = 0
+    const windowStartTime = withdrawEvents[cursor].ms
     while (
       windowEnd < withdrawEvents.length &&
-      withdrawEvents[windowEnd].timestamp.getTime() - windowStartTime <= WITHDRAWN_BURST_WINDOW_MS
+      withdrawEvents[windowEnd].ms - windowStartTime <= WITHDRAWN_BURST_WINDOW_MS
     ) {
       windowTotal += withdrawEvents[windowEnd].count
       windowEnd++
@@ -1124,7 +1308,9 @@ function* computeCaptureWideAlerts(packets: BgpPacket[], locale: Locale): Sliced
         packetIndex: withdrawEvents[cursor].packetIndex,
       })
       cursor = windowEnd // move past this burst instead of re-triggering on overlapping windows
+      windowTotal = 0
     } else {
+      windowTotal -= withdrawEvents[cursor].count
       cursor++
     }
   }
@@ -1175,12 +1361,18 @@ function* scopeAlertsWork(
 ): Sliced<DashboardAlert[]> {
   if (!scope) return alerts
 
+  const [scopeA, scopeB] = scope.split('|')
   const indices: number[] = []
   const collected: BgpPacket[] = []
   for (let index = 0; index < packets.length; index++) {
     if (pauseAt(index)) yield
     const packet = packets[index]
-    if (peeringKey(packet.srcIp, packet.dstIp) !== scope) continue
+    if (
+      !((packet.srcIp === scopeA && packet.dstIp === scopeB) ||
+        (packet.srcIp === scopeB && packet.dstIp === scopeA))
+    ) {
+      continue
+    }
     indices.push(index)
     collected.push(packet)
   }

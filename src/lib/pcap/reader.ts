@@ -33,11 +33,20 @@ export class BinaryReader {
   private _offset: number
   private _littleEndian: boolean
 
-  constructor(buffer: ArrayBuffer | Uint8Array, littleEndian = true) {
+  constructor(
+    buffer: ArrayBuffer | Uint8Array | DataView,
+    littleEndian = true,
+    base?: number,
+    length?: number
+  ) {
     if (buffer instanceof Uint8Array) {
       this.view = viewOf(buffer.buffer)
       this.base = buffer.byteOffset
       this.end = buffer.byteOffset + buffer.byteLength
+    } else if (buffer instanceof DataView) {
+      this.view = buffer
+      this.base = base ?? buffer.byteOffset
+      this.end = this.base + (length ?? buffer.byteLength)
     } else {
       this.view = viewOf(buffer)
       this.base = 0
@@ -108,6 +117,17 @@ export class BinaryReader {
     return value
   }
 
+  /** Read unsigned 24-bit big-endian integer */
+  readUint24(): number {
+    if (!this.hasBytes(3)) {
+      throw new RangeError('Buffer underflow: cannot read Uint24')
+    }
+    const at = this.base + this._offset
+    const view = this.view
+    this._offset += 3
+    return (view.getUint8(at) << 16) | view.getUint16(at + 1, false)
+  }
+
   /** Read unsigned 32-bit integer */
   readUint32(): number {
     if (!this.hasBytes(4)) {
@@ -128,7 +148,6 @@ export class BinaryReader {
     return value
   }
 
-  /** Read raw bytes */
   /**
    * The next `length` bytes, at most four, as the top bytes of a 32-bit
    * integer with zeros below: an IPv4 prefix's network address as the NLRI
@@ -188,6 +207,19 @@ export class BinaryReader {
     return this._offset
   }
 
+  /** Check whether the next 16 bytes are all 0xff (BGP message marker) without allocating a view. */
+  hasBgpMarker(): boolean {
+    if (!this.hasBytes(16)) return false
+    const at = this.base + this._offset
+    const view = this.view
+    return (
+      view.getUint32(at, false) === 0xffffffff &&
+      view.getUint32(at + 4, false) === 0xffffffff &&
+      view.getUint32(at + 8, false) === 0xffffffff &&
+      view.getUint32(at + 12, false) === 0xffffffff
+    )
+  }
+
   /** Peek at bytes without advancing position */
   peek(length: number): Uint8Array {
     if (!this.hasBytes(length)) {
@@ -205,9 +237,13 @@ export class BinaryReader {
     return this.view.getUint16(this.base + absoluteOffset, this._littleEndian)
   }
 
-  /** Create a sub-reader for a portion of the buffer */
+  /** Create a sub-reader for a portion of the buffer without allocating an intermediate Uint8Array. */
   subReader(length: number): BinaryReader {
-    const bytes = this.readBytes(length)
-    return new BinaryReader(bytes, this._littleEndian)
+    if (!this.hasBytes(length)) {
+      throw new RangeError(`Buffer underflow: cannot read ${length} bytes`)
+    }
+    const start = this.base + this._offset
+    this._offset += length
+    return new BinaryReader(this.view, this._littleEndian, start, length)
   }
 }

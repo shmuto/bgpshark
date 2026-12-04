@@ -73,25 +73,52 @@ export function TimeStrip() {
   const seconds = (ms: number) => `${(ms / 1000).toFixed(ms < 10_000 ? 3 : 1)}s`
   const { ticks, step } = useMemo(() => niceTicks(span), [span])
 
-  // Log scale: a burst of a hundred UPDATEs and a lone KEEPALIVE both stay
-  // visible, which is the point of a strip this short.
-  const h = (n: number) => (n === 0 ? 0 : Math.max(3, (30 * Math.log1p(n)) / Math.log1p(max)))
+  const barsSvg = useMemo(() => {
+    // Log scale: a burst of a hundred UPDATEs and a lone KEEPALIVE both stay
+    // visible, which is the point of a strip this short.
+    const denom = Math.log1p(max)
+    const h = (n: number) => (n === 0 ? 0 : Math.max(3, (30 * Math.log1p(n)) / denom))
 
-  // The scale is applied to the bin's total and the bar then split by share.
-  // Scaling each type on its own and stacking the results overflowed the
-  // strip: log1p(a) + log1p(b) is more than log1p(a + b), so a bin holding
-  // all three types could stand taller than the busiest bin and be clipped.
-  const segments = (bin: Bin) => {
-    const total = bin.keepalive + bin.open + bin.update
-    const height = h(total)
-    return ([
-      [bin.keepalive, 'fill-bgp-keepalive/50'],
-      [bin.open, 'fill-bgp-open'],
-      [bin.update, 'fill-bgp-update'],
-    ] as const)
-      .filter(([n]) => n > 0)
-      .map(([n, cls]) => ({ height: (height * n) / total, cls }))
-  }
+    // The scale is applied to the bin's total and the bar then split by share.
+    // Scaling each type on its own and stacking the results overflowed the
+    // strip: log1p(a) + log1p(b) is more than log1p(a + b), so a bin holding
+    // all three types could stand taller than the busiest bin and be clipped.
+    const segments = (bin: Bin) => {
+      const total = bin.keepalive + bin.open + bin.update
+      const height = h(total)
+      return ([
+        [bin.keepalive, 'fill-bgp-keepalive/50'],
+        [bin.open, 'fill-bgp-open'],
+        [bin.update, 'fill-bgp-update'],
+      ] as const)
+        .filter(([n]) => n > 0)
+        .map(([n, cls]) => ({ height: (height * n) / total, cls }))
+    }
+
+    return (
+      <svg
+        className="absolute inset-x-0 top-1.5 h-[34px] w-full"
+        viewBox={`0 0 ${BINS} 34`}
+        preserveAspectRatio="none"
+        aria-hidden="true"
+      >
+        {bins.map((bin, i) => {
+          let y = 34
+          return (
+            <g key={i}>
+              {segments(bin).map(({ height, cls }, j) => {
+                y -= height
+                return <rect key={j} x={i + 0.1} y={y} width={0.8} height={height} className={cls} />
+              })}
+            </g>
+          )
+        })}
+        {notifications.map((ratio, i) => (
+          <rect key={`n${i}`} x={ratio * BINS - 0.15} y={0} width={0.3} height={34} className="fill-bgp-notification" />
+        ))}
+      </svg>
+    )
+  }, [bins, max, notifications])
 
   return (
     <div className="flex h-14 shrink-0 items-stretch gap-3 border-b border-hair bg-surface px-3">
@@ -138,27 +165,7 @@ export function TimeStrip() {
         }}
         onPointerCancel={() => setDrag(null)}
       >
-        <svg
-          className="absolute inset-x-0 top-1.5 h-[34px] w-full"
-          viewBox={`0 0 ${BINS} 34`}
-          preserveAspectRatio="none"
-          aria-hidden="true"
-        >
-          {bins.map((bin, i) => {
-            let y = 34
-            return (
-              <g key={i}>
-                {segments(bin).map(({ height, cls }, j) => {
-                  y -= height
-                  return <rect key={j} x={i + 0.1} y={y} width={0.8} height={height} className={cls} />
-                })}
-              </g>
-            )
-          })}
-          {notifications.map((ratio, i) => (
-            <rect key={`n${i}`} x={ratio * BINS - 0.15} y={0} width={0.3} height={34} className="fill-bgp-notification" />
-          ))}
-        </svg>
+        {barsSvg}
         <div className="absolute inset-x-0 top-[40px] border-t border-hair-strong" aria-hidden="true" />
         {ticks.map((ms) => (
           <span
