@@ -1,6 +1,6 @@
 import { test, expect } from '@playwright/test'
 import { readFileSync } from 'node:fs'
-import { corruptCapture, evpnCapture, loadCapture, loadSample, openMessagesAfterLoad, runSql } from './helpers'
+import { corruptCapture, evpnCapture, loadCapture, loadSample, openMessagesAfterLoad, runSql, waitForDatabase } from './helpers'
 
 const SAMPLE = new URL('../../public/sample.pcapng', import.meta.url).pathname
 
@@ -121,4 +121,28 @@ test.describe('the app makes no third-party requests', () => {
     expect(body).toContain('Results (1 rows)')
     expect(refused).toEqual([])
   })
+})
+
+/**
+ * DuckDB is fetched and started only for the SQL Console. It used to load
+ * every capture in the background, which held the main thread for seconds on
+ * a large one and ran the worker out of memory on a dense one — for a backend
+ * only the console needs. Every other screen reads the parsed packets.
+ */
+test('DuckDB is not fetched until the SQL Console is opened', async ({ page }) => {
+  const duckdb: string[] = []
+  page.on('request', (request) => {
+    if (/duckdb/i.test(new URL(request.url()).pathname)) duckdb.push(request.url())
+  })
+
+  await loadSample(page)
+  for (const tab of ['Sessions', 'Routes', 'Messages']) {
+    await page.getByRole('link', { name: tab, exact: true }).click()
+    await page.waitForLoadState('networkidle')
+  }
+  expect(duckdb, 'DuckDB was requested before the SQL Console opened').toEqual([])
+
+  await page.getByRole('link', { name: 'SQL', exact: true }).click()
+  await waitForDatabase(page)
+  expect(duckdb.length).toBeGreaterThan(0)
 })
