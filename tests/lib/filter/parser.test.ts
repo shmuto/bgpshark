@@ -5,6 +5,7 @@ import {
   matchTransportFrame,
   normalizeFieldName,
   getSuggestions,
+  getFilterFieldValues,
   FILTER_FIELDS,
 } from '../../../src/lib/filter/parser'
 import type {
@@ -734,5 +735,47 @@ describe('parse errors', () => {
       expect(errors.length).toBeGreaterThan(0)
       for (const error of errors) expect(error.detail.code).toBeTruthy()
     }
+  })
+})
+
+describe('getFilterFieldValues ordering', () => {
+  test('orders ASNs numerically and puts IPv4 before IPv6', () => {
+    const packets: BgpPacket[] = [
+      {
+        ...createOpenPacket(),
+        srcIp: '2001:db8::1',
+        dstIp: '10.0.0.2',
+        messages: [
+          {
+            type: 'UPDATE',
+            withdrawnRoutesLength: 0,
+            withdrawnRoutes: [],
+            totalPathAttributeLength: 0,
+            pathAttributes: [
+              {
+                flags: 0x40,
+                typeCode: 2,
+                typeName: 'AS_PATH',
+                length: 0,
+                rawValue: new Uint8Array(),
+                parsed: {
+                  type: 'AS_PATH',
+                  segments: [{ type: 'AS_SEQUENCE', asNumbers: [65002, 100, 1000, 2] }],
+                },
+              },
+            ],
+            nlri: [
+              { prefix: '2001:db8::', length: 32 },
+              { prefix: '10.0.0.0', length: 24 },
+              { prefix: '192.0.2.0', length: 24 },
+            ],
+          } as unknown as BgpUpdateMessage,
+        ],
+      },
+    ]
+
+    expect(getFilterFieldValues(packets, 'asn')).toEqual(['2', '100', '1000', '65002'])
+    expect(getFilterFieldValues(packets, 'prefix')).toEqual(['10.0.0.0/24', '192.0.2.0/24', '2001:db8::/32'])
+    expect(getFilterFieldValues(packets, 'ip' as never)).toEqual(['10.0.0.2', '2001:db8::1'])
   })
 })

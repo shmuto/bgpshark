@@ -684,7 +684,10 @@ function parseAsPath(reader: BinaryReader, is4byte: boolean): ParsedPathAttribut
 }
 
 function parseCommunities(reader: BinaryReader, length: number): ParsedPathAttribute {
-  const count = Math.floor(length / 4)
+  if (length % 4 !== 0) {
+    throw new Error(`COMMUNITIES length ${length} is not a multiple of 4`)
+  }
+  const count = length / 4
   const communities = new Array<string>(count)
 
   for (let i = 0; i < count; i++) {
@@ -707,7 +710,10 @@ function parseCommunities(reader: BinaryReader, length: number): ParsedPathAttri
 }
 
 function parseLargeCommunities(reader: BinaryReader, length: number): ParsedPathAttribute {
-  const count = Math.floor(length / 12)
+  if (length % 12 !== 0) {
+    throw new Error(`LARGE_COMMUNITIES length ${length} is not a multiple of 12`)
+  }
+  const count = length / 12
   const communities = new Array<{ globalAdmin: number; localData1: number; localData2: number }>(count)
 
   for (let i = 0; i < count; i++) {

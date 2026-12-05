@@ -660,6 +660,15 @@ describe('teardowns nothing explained', () => {
   test('a healthy session still ends the capture without a row', () => {
     expect(byId(alertsFor(connection(0, 'none')), 'silent-teardown-')).toHaveLength(0)
   })
+
+  test('non-monotonic frameIndex still joins BGP packets to their TCP frames', () => {
+    const part = connection(0, 'RST')
+    // Reverse the BGP packet order so the two-pointer join falls back to map lookup.
+    const reversed = { frames: part.frames, bgp: [...part.bgp].reverse() }
+    const rows = byId(alertsFor(reversed), 'silent-teardown-')
+    expect(rows).toHaveLength(1)
+    expect(rows[0].frameIndex).toBe(6)
+  })
 })
 
 /**

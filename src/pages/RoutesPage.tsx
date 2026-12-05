@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import { useApp } from '../context/AppContext'
-import { useWorkspace } from '../context/WorkspaceContext'
+import { BACKGROUND_FINDINGS_MIN_PACKETS, useWorkspace } from '../context/WorkspaceContext'
 import { useAutoSelectFirst } from '../hooks/useAutoSelectFirst'
 import { useIsCompact } from '../hooks/useMediaQuery'
 import { BackToList, PaneDivider } from '../components/common'
@@ -182,13 +182,17 @@ export function RoutesPage() {
   // typing in the box or clicking a header never walks the packets again.
   // When the capture is large and the background task has not cached stats yet,
   // compute them in slices so opening Routes or changing the time window does
-  // not freeze the page.
-  const needsAsyncStats = scopedPackets.length > 10_000 && !hasPrefixStats(scopedPackets)
+  // not freeze the page. Keep showing the previous stats from the same capture
+  // until the new slice completes so dragging the time window never flashes an
+  // empty table.
+  const needsAsyncStats =
+    scopedPackets.length > BACKGROUND_FINDINGS_MIN_PACKETS && !hasPrefixStats(scopedPackets)
   const syncPrefixStats = useMemo(
     () => (needsAsyncStats ? null : prefixStatsFor(scopedPackets)),
     [needsAsyncStats, scopedPackets]
   )
   const [asyncPrefixStats, setAsyncPrefixStats] = useState<{
+    capture: typeof packets
     input: typeof scopedPackets
     stats: PrefixStats[]
   } | null>(null)
@@ -196,13 +200,19 @@ export function RoutesPage() {
     if (!needsAsyncStats) return
     const controller = new AbortController()
     void prefixStatsForAsync(scopedPackets, controller.signal).then((stats) => {
-      if (stats) setAsyncPrefixStats({ input: scopedPackets, stats })
+      if (stats) setAsyncPrefixStats({ capture: packets, input: scopedPackets, stats })
     })
     return () => controller.abort()
-  }, [needsAsyncStats, scopedPackets])
-  const prefixStats =
-    syncPrefixStats ??
-    (asyncPrefixStats && asyncPrefixStats.input === scopedPackets ? asyncPrefixStats.stats : EMPTY_STATS)
+  }, [needsAsyncStats, packets, scopedPackets])
+  const statsPending =
+    needsAsyncStats && !(asyncPrefixStats && asyncPrefixStats.input === scopedPackets)
+  const fallbackStats =
+    asyncPrefixStats && asyncPrefixStats.capture === packets
+      ? asyncPrefixStats.stats
+      : hasPrefixStats(packets)
+        ? prefixStatsFor(packets)
+        : EMPTY_STATS
+  const prefixStats = syncPrefixStats ?? fallbackStats
 
   /** Decide what kind of search the text is before matching anything against it. */
   const search = useMemo((): Search | null => {
@@ -355,7 +365,7 @@ export function RoutesPage() {
     slicedSort && slicedSort.input === filteredPrefixes && slicedSort.compare === compareRoutes
       ? slicedSort.sorted
       : null
-  const sorting = largeList && slicedSorted === null
+  const sorting = statsPending || (largeList && slicedSorted === null)
   const sortedPrefixes = syncSorted ?? slicedSorted ?? filteredPrefixes
 
   // Only the rows near the viewport are mounted: a busy capture holds tens of
@@ -699,7 +709,7 @@ export function RoutesPage() {
             </table>
             {sortedPrefixes.length === 0 && (
               <div className="text-center text-dim py-8">
-                {rt.noPrefixesFound}
+                {statsPending ? rt.sorting : rt.noPrefixesFound}
               </div>
             )}
           </div>

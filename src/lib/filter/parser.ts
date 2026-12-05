@@ -1857,6 +1857,29 @@ export function getFilterFieldValues(packets: BgpPacket[], field: FilterFieldNam
   return getFieldValues(field, () => dynamicValuesFor(packets))
 }
 
+const NUMERIC_VALUE_FIELDS = new Set<string>(['asn', 'src_as'])
+const IP_VALUE_FIELDS = new Set<string>([
+  'ip',
+  'peer',
+  'src_ip',
+  'dst_ip',
+  'next_hop',
+  'prefix',
+  'nlri',
+  'withdrawn',
+])
+
+function compareNumericStrings(a: string, b: string): number {
+  return Number(a) - Number(b)
+}
+
+function compareIpFirst(a: string, b: string): number {
+  const aIsV6 = a.includes(':')
+  const bIsV6 = b.includes(':')
+  if (aIsV6 !== bIsV6) return aIsV6 ? 1 : -1
+  return a < b ? -1 : a > b ? 1 : 0
+}
+
 /** `dynamicValuesOf` is only called for a field whose values come from the capture. */
 function getFieldValues(field: FilterFieldName, dynamicValuesOf: () => DynamicValues): string[] {
   const fieldDef = FILTER_FIELDS[field]
@@ -1871,9 +1894,13 @@ function getFieldValues(field: FilterFieldName, dynamicValuesOf: () => DynamicVa
   let sorted = dynamicValues.sorted.get(field)
   if (!sorted) {
     const { sets } = dynamicValues
-    sorted = isBidirectionalField(field)
-      ? Array.from(new Set([...(sets.src_ip ?? []), ...(sets.dst_ip ?? [])])).sort()
-      : Array.from(sets[field] ?? []).sort()
+    const list = isBidirectionalField(field)
+      ? Array.from(new Set([...(sets.src_ip ?? []), ...(sets.dst_ip ?? [])]))
+      : Array.from(sets[field] ?? [])
+    if (NUMERIC_VALUE_FIELDS.has(field)) list.sort(compareNumericStrings)
+    else if (IP_VALUE_FIELDS.has(field)) list.sort(compareIpFirst)
+    else list.sort()
+    sorted = list
     dynamicValues.sorted.set(field, sorted)
   }
   return sorted
