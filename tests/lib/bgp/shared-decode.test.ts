@@ -93,7 +93,7 @@ describe('shared decoded values', () => {
     expect(result.packets.map((p) => p.parseWarnings.length)).toEqual([1, 1])
   })
 
-  test('prefixes with a Path Identifier keep their own', () => {
+  test('prefixes with a Path Identifier share identical (pathId, prefix) objects and keep distinct pathIds separate', () => {
     const capabilities = (as: number) => [
       { type: 'MULTIPROTOCOL' as const, afi: Afi.IPV4, safi: Safi.UNICAST },
       { type: 'FOUR_OCTET_AS' as const, asNumber: as },
@@ -105,6 +105,7 @@ describe('shared decoded values', () => {
         [
           announce([{ prefix: '192.0.2.0/24', pathId: 1 }], route),
           announce([{ prefix: '192.0.2.0/24', pathId: 2 }], route),
+          announce([{ prefix: '192.0.2.0/24', pathId: 1 }], route),
         ],
         { a: { ...A, capabilities: capabilities(65001) }, b: { ...B, capabilities: capabilities(65002) } }
       )
@@ -112,7 +113,51 @@ describe('shared decoded values', () => {
     expect(updates.map((u) => u.nlri[0])).toEqual([
       { prefix: '192.0.2.0', length: 24, pathId: 1 },
       { prefix: '192.0.2.0', length: 24, pathId: 2 },
+      { prefix: '192.0.2.0', length: 24, pathId: 1 },
     ])
+    expect(updates[2].nlri[0]).toBe(updates[0].nlri[0])
+    expect(updates[1].nlri[0]).not.toBe(updates[0].nlri[0])
+  })
+
+  test('identical EVPN routes share one decoded prefix object across UPDATEs', () => {
+    // Type 2 MAC/IP route: RD 10.0.0.1:100, ESI 0, EthTag 0, MAC 00:0c:29:aa:bb:cc, IP len 0, VNI 2002
+    const evpnRouteBytes = [
+      2, 33,
+      0, 1, 10, 0, 0, 1, 0, 100,
+      0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+      0, 0, 0, 0,
+      48, 0x00, 0x0c, 0x29, 0xaa, 0xbb, 0xcc,
+      0,
+      0x00, 0x7d, 0x21,
+    ]
+    const buildEvpnPacket = (frameIndex: number, nextHopLastOctet: number): RawPacket => {
+      const mpReach = [0, 25, 70, 4, 10, 0, 0, nextHopLastOctet, 0, ...evpnRouteBytes]
+      const attrs = [0x40, 0x01, 0x01, 0x00, 0x80, 0x0e, mpReach.length, ...mpReach]
+      const body = [0, 0, (attrs.length >> 8) & 0xff, attrs.length & 0xff, ...attrs]
+      const message = new Uint8Array([...new Array(16).fill(0xff), 0, 19 + body.length, 2, ...body])
+      return {
+        frameIndex,
+        timestamp: new Date('2024-01-01T00:00:00Z'),
+        capturedLength: message.length,
+        originalLength: message.length,
+        srcIp: '10.0.0.2',
+        dstIp: '10.0.0.1',
+        srcPort: 179,
+        dstPort: 51000,
+        tcpPayload: message,
+        tcpFlags: { fin: false, syn: false, rst: false, psh: true, ack: true, urg: false },
+      }
+    }
+    const result = parseBgpFromPackets([buildEvpnPacket(1, 1), buildEvpnPacket(2, 2)])
+    const updates = result.packets.flatMap((p) => p.messages).filter((m): m is BgpUpdateMessage => m.type === 'UPDATE')
+    const nlriOf = (u: BgpUpdateMessage) => {
+      const mp = u.pathAttributes.find((a) => a.parsed?.type === 'MP_REACH_NLRI')?.parsed
+      return mp && mp.type === 'MP_REACH_NLRI' ? mp.nlri : []
+    }
+    expect(updates).toHaveLength(2)
+    expect(updates[1].pathAttributes).not.toBe(updates[0].pathAttributes)
+    expect(nlriOf(updates[0])).toHaveLength(1)
+    expect(nlriOf(updates[1])[0]).toBe(nlriOf(updates[0])[0])
   })
 
   test('more distinct prefixes than the cache has room for still decode to themselves', () => {

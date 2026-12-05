@@ -118,7 +118,9 @@ class RouteStats implements PrefixStats {
   flap = 0
   lastSeenMs: number
   eventCount = 0
-  history: RouteHistory = NO_HISTORY
+  private historyStore: HistoryStore | null = null
+  private historyStart = 0
+  private historyLength = 0
   private readonly prefix: BgpPrefix
   private parsedPrefix: ParsedPrefix | null | undefined = undefined
 
@@ -127,6 +129,18 @@ class RouteStats implements PrefixStats {
     this.prefix = prefix
     this.lastSeen = timestamp
     this.lastSeenMs = ms
+  }
+
+  setHistory(store: HistoryStore, start: number, length: number): void {
+    this.historyStore = store
+    this.historyStart = start
+    this.historyLength = length
+  }
+
+  get history(): RouteHistory {
+    return this.historyStore
+      ? new RouteHistory(this.historyStore, this.historyStart, this.historyLength)
+      : NO_HISTORY
   }
 
   get parsed(): ParsedPrefix | null {
@@ -302,9 +316,11 @@ const CHUNK_MASK = CHUNK - 1
  * in the same packet: 2GB allocated and 1GB copied in one go, which held the
  * page for 0.7 seconds, and left a quarter to a half of each column unused.
  */
+const EMPTY_INT32 = new Int32Array(0)
+
 class Int32Column {
   private readonly chunks: Int32Array[] = []
-  private current: Int32Array = new Int32Array(0)
+  private current: Int32Array = EMPTY_INT32
   length = 0
 
   push(value: number): void {
@@ -317,8 +333,18 @@ class Int32Column {
     this.length++
   }
 
-  get(index: number): number {
-    return this.chunks[index >>> CHUNK_BITS][index & CHUNK_MASK]
+  get chunkCount(): number {
+    return this.chunks.length
+  }
+
+  chunk(index: number): Int32Array {
+    return this.chunks[index]
+  }
+
+  /** Drop a consumed chunk's backing buffer early to reduce peak memory during `finish`. */
+  releaseChunk(index: number): void {
+    this.chunks[index] = EMPTY_INT32
+    if (index === this.chunks.length - 1) this.current = EMPTY_INT32
   }
 }
 
@@ -512,7 +538,9 @@ function withAsns(current: readonly string[], added: readonly string[]): readonl
     grown ??= [...current]
     grown.push(asn)
   }
-  return grown ?? current
+  // Fitted: `push` past the copy's length leaves V8's growth slack behind,
+  // and there is one of these per route.
+  return grown ? fitted(grown) : current
 }
 
 /** What a route's statistics hold until `finish` fills in its history. */
@@ -561,7 +589,7 @@ interface Gathered {
  * rests when lists do not repeat.
  */
 function createAggregator(packets: BgpPacket[]) {
-  const stats: PrefixStats[] = []
+  const stats: RouteStats[] = []
   const statIds = new Map<string, number>()
   /**
    * Each decoded IPv6 or EVPN prefix's route, so its key — a string built from
@@ -788,23 +816,52 @@ function createAggregator(packets: BgpPacket[]) {
     }
   }
 
-  const addPacket = (packet: BgpPacket, packetIndex: number) => {
+  /**
+   * The last packet's session, since packets come in long runs from one
+   * session: two `Map` lookups per packet become two string compares.
+   */
+  let lastSrc: string | null = null
+  let lastDst: string | null = null
+  let lastRouteUp: RouteStates | null = null
+  /**
+   * Whether every packet so far was no earlier than the one before it. Then
+   * each route's events, recorded in packet order, are in time order too, and
+   * `finish` need not check them one by one.
+   */
+  let timestampsMonotonic = true
+  let lastPacketMs = -Infinity
+
+  const sessionStates = (srcIp: string, dstIp: string): RouteStates => {
+    if (srcIp === lastSrc && dstIp === lastDst) return lastRouteUp!
+    let receivers = routeUpBySession.get(srcIp)
+    if (!receivers) {
+      receivers = new Map()
+      routeUpBySession.set(srcIp, receivers)
+    }
+    let routeUp = receivers.get(dstIp)
+    if (!routeUp) {
+      routeUp = new RouteStates(denseBudget)
+      receivers.set(dstIp, routeUp)
+    }
+    lastSrc = srcIp
+    lastDst = dstIp
+    lastRouteUp = routeUp
+    return routeUp
+  }
+
+  const addPacket = (packet: BgpPacket, packetIndex: number) =>
     // The session the packet belongs to — who spoke and who to. The sender
     // alone is not enough: a route server sends every member the routes it
     // learned, from one address, and each member's copy goes up and down on
     // its own.
-    let receivers = routeUpBySession.get(packet.srcIp)
-    if (!receivers) {
-      receivers = new Map()
-      routeUpBySession.set(packet.srcIp, receivers)
-    }
-    let routeUp = receivers.get(packet.dstIp)
-    if (!routeUp) {
-      routeUp = new RouteStates(denseBudget)
-      receivers.set(packet.dstIp, routeUp)
-    }
+    addPacketTo(packet, packetIndex, sessionStates(packet.srcIp, packet.dstIp))
+
+  const addPacketTo = (packet: BgpPacket, packetIndex: number, routeUp: RouteStates) => {
     const { timestamp } = packet
     const ms = timestamp.getTime()
+    // NaN compares false both ways: treat it as out of order, to be safe.
+    if (!(ms >= lastPacketMs)) timestampsMonotonic = false
+    else lastPacketMs = ms
 
     for (const msg of packet.messages) {
       if (msg.type !== 'UPDATE') continue
@@ -846,11 +903,18 @@ function createAggregator(packets: BgpPacket[]) {
   function* finish(): Sliced<PrefixStats[]> {
     // Lay each route's events side by side, in the order they were recorded:
     // a counting sort on the route, which keeps that order within each one.
+    // The columns are walked a chunk at a time, and each working chunk let go
+    // once laid out, so the copy and the columns are not both whole at once.
     const total = eventStat.length
     const offsets = new Int32Array(stats.length + 1)
-    for (let event = 0; event < total; event++) {
-      offsets[eventStat.get(event) + 1]++
-      if (pauseAt(event)) yield
+    let event = 0
+    for (let c = 0; c < eventStat.chunkCount; c++) {
+      const chunk = eventStat.chunk(c)
+      const n = Math.min(chunk.length, total - event)
+      for (let i = 0; i < n; i++, event++) {
+        offsets[chunk[i] + 1]++
+        if (pauseAt(event)) yield
+      }
     }
     for (let statId = 0; statId < stats.length; statId++) offsets[statId + 1] += offsets[statId]
     const cursor = offsets.slice(0, stats.length)
@@ -863,27 +927,45 @@ function createAggregator(packets: BgpPacket[]) {
       announcements,
     }
     const distinct = eventDistinct as Int32Column | null
-    for (let event = 0; event < total; event++) {
-      const at = cursor[eventStat.get(event)]++
-      store.packetIndex[at] = eventPacket.get(event)
-      store.announcement[at] = eventAnnouncement.get(event)
-      if (distinct) store.distinct![at] = distinct.get(event)
-      if (pauseAt(event)) yield
+    const storePacket = store.packetIndex
+    const storeAnnouncement = store.announcement
+    const storeDistinct = store.distinct
+    event = 0
+    for (let c = 0; c < eventStat.chunkCount; c++) {
+      const statChunk = eventStat.chunk(c)
+      const packetChunk = eventPacket.chunk(c)
+      const announcementChunk = eventAnnouncement.chunk(c)
+      const distinctChunk = distinct ? distinct.chunk(c) : null
+      const n = Math.min(statChunk.length, total - event)
+      for (let i = 0; i < n; i++, event++) {
+        const at = cursor[statChunk[i]]++
+        storePacket[at] = packetChunk[i]
+        storeAnnouncement[at] = announcementChunk[i]
+        if (distinctChunk) storeDistinct![at] = distinctChunk[i]
+        if (pauseAt(event)) yield
+      }
+      eventStat.releaseChunk(c)
+      eventPacket.releaseChunk(c)
+      eventAnnouncement.releaseChunk(c)
+      distinct?.releaseChunk(c)
     }
 
     // Sort history by timestamp. Packets come in capture order, so a history is
-    // almost always in order already; checking is far cheaper than sorting.
-    const timeOf = (at: number) => packets[store.packetIndex[at]].timestamp.getTime()
+    // almost always in order already: when every packet was, so is every
+    // history, and otherwise checking is still far cheaper than sorting.
+    const timeOf = (at: number) => packets[storePacket[at]].timestamp.getTime()
     for (let statId = 0; statId < stats.length; statId++) {
       const start = offsets[statId]
       const end = offsets[statId + 1]
-      for (let at = start + 1; at < end; at++) {
-        if (timeOf(at) < timeOf(at - 1)) {
-          sortRange(store, start, end, timeOf)
-          break
+      if (!timestampsMonotonic) {
+        for (let at = start + 1; at < end; at++) {
+          if (timeOf(at) < timeOf(at - 1)) {
+            sortRange(store, start, end, timeOf)
+            break
+          }
         }
       }
-      stats[statId].history = new RouteHistory(store, start, end - start)
+      stats[statId].setHistory(store, start, end - start)
       if (pauseAt(statId)) yield
     }
 

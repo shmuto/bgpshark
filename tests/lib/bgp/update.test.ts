@@ -355,3 +355,33 @@ describe('AS4_PATH reconciliation (RFC 6793)', () => {
     expect(asPathOf(msg.pathAttributes)).toEqual([{ type: 'AS_SEQUENCE', asNumbers: [65001, 65002] }])
   })
 })
+
+describe('malformed community attribute lengths', () => {
+  test('COMMUNITIES whose length is not a multiple of 4 emits a warning and keeps rawValue', () => {
+    const warnings: string[] = []
+    const bad = [0, 1, 0, 2, 0xff]
+    const msg = parseUpdateMessage(
+      update([...ORIGIN, ...NEXT_HOP, ...attr(0xc0, 8, bad)], [24, 10, 1, 1]),
+      warnings,
+      decoding()
+    )
+    const comm = msg.pathAttributes.find((a) => a.typeCode === 8)
+    expect(comm?.parsed).toBeUndefined()
+    expect(Array.from(comm?.rawValue ?? [])).toEqual(bad)
+    expect(warnings.some((w) => w.includes('COMMUNITIES'))).toBe(true)
+  })
+
+  test('LARGE_COMMUNITIES whose length is not a multiple of 12 emits a warning and keeps rawValue', () => {
+    const warnings: string[] = []
+    const bad = [0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3, 0xff]
+    const msg = parseUpdateMessage(
+      update([...ORIGIN, ...NEXT_HOP, ...attr(0xc0, 32, bad)], [24, 10, 1, 1]),
+      warnings,
+      decoding()
+    )
+    const lcomm = msg.pathAttributes.find((a) => a.typeCode === 32)
+    expect(lcomm?.parsed).toBeUndefined()
+    expect(Array.from(lcomm?.rawValue ?? [])).toEqual(bad)
+    expect(warnings.some((w) => w.includes('LARGE_COMMUNITIES'))).toBe(true)
+  })
+})

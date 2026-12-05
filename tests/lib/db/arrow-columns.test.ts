@@ -227,4 +227,53 @@ describe('arrow columns', () => {
       { x: 'c', y: 'b' },
     ])
   })
+
+  test('all-NULL columns emit arrow.Null() and transition cleanly to populated batches after reset', () => {
+    const batch = tableBatch('t', () => ({
+      n: new NumberColumn(),
+      i: new Int32Column(),
+      b: new BoolColumn(),
+      s: new TextColumn(),
+      d: new StringDictionaryColumn(),
+      l: new TextListColumn(),
+      t: new TimestampColumn(),
+    }))
+
+    // Batch 1: every column is all-NULL
+    batch.rows = 3
+    const ipc1 = batchToIpc(arrow, batch)
+    const table1 = arrow.tableFromIPC(ipc1)
+    for (const field of table1.schema.fields) {
+      expect(arrow.DataType.isNull(field.type)).toBe(true)
+    }
+    expect(table1.toArray().map((r) => r.toJSON())).toEqual([
+      { n: null, i: null, b: null, s: null, d: null, l: null, t: null },
+      { n: null, i: null, b: null, s: null, d: null, l: null, t: null },
+      { n: null, i: null, b: null, s: null, d: null, l: null, t: null },
+    ])
+
+    // Batch 2: after reset, every column has values
+    batch.reset()
+    const row = batch.rows++
+    batch.columns.n.set(row, 1.5)
+    batch.columns.i.set(row, 42)
+    batch.columns.b.set(row, true)
+    batch.columns.s.set(row, 'hello')
+    batch.columns.d.set(row, '10.0.0.1')
+    batch.columns.l.set(row, ['warn'])
+    batch.columns.t.set(row, 1_700_000_000_000)
+    const rows2 = roundTrip(batch).map((r) => ({ ...r, l: [...r.l], t: Number(r.t) }))
+    expect(rows2).toEqual([
+      { n: 1.5, i: 42, b: true, s: 'hello', d: '10.0.0.1', l: ['warn'], t: 1_700_000_000_000 },
+    ])
+
+    // Batch 3: back to all-NULL after reset
+    batch.reset()
+    batch.rows = 2
+    const table3 = arrow.tableFromIPC(batchToIpc(arrow, batch))
+    for (const field of table3.schema.fields) {
+      expect(arrow.DataType.isNull(field.type)).toBe(true)
+    }
+    expect(table3.numRows).toBe(2)
+  })
 })

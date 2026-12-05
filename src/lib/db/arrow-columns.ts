@@ -82,6 +82,10 @@ class Validity {
     this.present = 0
   }
 
+  get isEmpty(): boolean {
+    return this.present === 0
+  }
+
   /** The bitmap for `length` rows, and how many of them are NULL. */
   take(length: number): { nullBitmap: Uint8Array; nullCount: number } {
     const bytes = (length + 7) >> 3
@@ -112,6 +116,7 @@ export class NumberColumn {
   }
 
   toData(arrow: Arrow, length: number): ArrowData {
+    if (this.validity.isEmpty) return arrow.makeData({ type: new arrow.Null(), length })
     return arrow.makeData({
       type: new arrow.Float64(),
       length,
@@ -144,6 +149,7 @@ export class Int32Column {
   }
 
   toData(arrow: Arrow, length: number): ArrowData {
+    if (this.validity.isEmpty) return arrow.makeData({ type: new arrow.Null(), length })
     return arrow.makeData({
       type: new arrow.Int32(),
       length,
@@ -180,6 +186,7 @@ export class TimestampColumn {
   }
 
   toData(arrow: Arrow, length: number): ArrowData {
+    if (this.validity.isEmpty) return arrow.makeData({ type: new arrow.Null(), length })
     const halves = atLeast(this.halves, 2 * length)
     return arrow.makeData({
       type: new arrow.TimestampMillisecond(),
@@ -209,6 +216,7 @@ export class BoolColumn {
   }
 
   toData(arrow: Arrow, length: number): ArrowData {
+    if (this.validity.isEmpty) return arrow.makeData({ type: new arrow.Null(), length })
     const bytes = (length + 7) >> 3
     return arrow.makeData({
       type: new arrow.Bool(),
@@ -287,7 +295,16 @@ export class TextColumn {
     this.validity.set(row)
   }
 
-  toData(arrow: Arrow, length: number): import('apache-arrow').Data<import('apache-arrow').Utf8> {
+  get isEmpty(): boolean {
+    return this.validity.isEmpty
+  }
+
+  toData(arrow: Arrow, length: number): ArrowData {
+    if (this.validity.isEmpty) return arrow.makeData({ type: new arrow.Null(), length })
+    return this.toUtf8Data(arrow, length)
+  }
+
+  toUtf8Data(arrow: Arrow, length: number): import('apache-arrow').Data<import('apache-arrow').Utf8> {
     return arrow.makeData({
       type: new arrow.Utf8(),
       length,
@@ -337,6 +354,10 @@ export class DictionaryKeys<K> {
     return this.entries.size
   }
 
+  get isEmpty(): boolean {
+    return this.validity.isEmpty
+  }
+
   clear(): void {
     this.entries.clear()
     this.validity.clear()
@@ -376,7 +397,10 @@ export class DictionaryColumn<K = string> {
   }
 
   toData(arrow: Arrow, length: number): ArrowData {
-    const dictionary = arrow.makeVector(this.values.toData(arrow, this.keys.size))
+    if (this.keys.isEmpty || this.values.isEmpty) {
+      return arrow.makeData({ type: new arrow.Null(), length })
+    }
+    const dictionary = arrow.makeVector(this.values.toUtf8Data(arrow, this.keys.size))
     return arrow.makeData({
       type: new arrow.Dictionary(new arrow.Utf8(), new arrow.Int32(), this.id, false),
       length,
@@ -423,13 +447,14 @@ export class TextListColumn {
   }
 
   toData(arrow: Arrow, length: number): ArrowData {
+    if (this.validity.isEmpty) return arrow.makeData({ type: new arrow.Null(), length })
     const child = new arrow.Field('item', new arrow.Utf8(), true)
     return arrow.makeData({
       type: new arrow.List(child),
       length,
       ...this.validity.take(length),
       valueOffsets: this.offsets.take(length),
-      child: this.items.toData(arrow, this.itemCount),
+      child: this.items.toUtf8Data(arrow, this.itemCount),
     })
   }
 }

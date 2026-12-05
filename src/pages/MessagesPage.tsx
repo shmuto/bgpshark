@@ -3,26 +3,25 @@ import { Navigate, useLocation, useSearchParams } from 'react-router-dom'
 import { useApp } from '../context/AppContext'
 import { useWorkspace } from '../context/WorkspaceContext'
 import { useFilter } from '../hooks/useFilter'
-import { AddFilterPopover, BackToList, ColumnPicker, PacketList, PaneDivider, QueryInput, type DisplayPacket } from '../components/common'
+import {
+  AddFilterPopover,
+  BackToList,
+  ColumnPicker,
+  PacketList,
+  PaneDivider,
+  QueryInput,
+  isBgpDisplayPacket,
+  type DisplayPacket,
+} from '../components/common'
 import { usePacketColumns } from '../hooks/usePacketColumns'
 import { useIsCompact } from '../hooks/useMediaQuery'
 import { useSplitPane } from '../hooks/useSplitPane'
 import { PacketDetail } from '../components/message/PacketDetail'
 import { holdTimerContext, keepaliveContext } from '../lib/bgp/hold-timer'
 import { routeRefreshDiff } from '../lib/bgp/route-refresh'
-import type {
-  BgpPacket,
-  BgpUpdateMessage,
-  BgpOpenMessage,
-  MpReachNlriAttribute,
-  MpUnreachNlriAttribute,
-  AsPathAttribute,
-  NextHopAttribute,
-  CommunitiesAttribute,
-  LargeCommunitiesAttribute,
-} from '../lib/bgp/types'
+import type { BgpPacket } from '../lib/bgp/types'
 import { writePcap, sliceFileName, type GenericPacket } from '../lib/pcap'
-import { FILTER_FIELDS, matchTransportFrame, type FilterFieldName } from '../lib/filter/parser'
+import { getFilterFieldValues, matchTransportFrame, type FilterFieldName } from '../lib/filter/parser'
 import { appendCondition, formatCondition } from '../lib/filter/compose'
 import { FilterActionsContext } from '../context/filter-actions'
 import { useI18n } from '../i18n'
@@ -280,13 +279,13 @@ function MessagesView({ linked }: { linked: boolean }) {
    * frames it names, exactly as in BGP Only mode.
    */
   const filterActive = query.trim() !== '' && parsedQuery.errors.length === 0
-  const displayPackets = useMemo((): DisplayPacket[] => {
+  const { displayPackets, displayBgpCount, displayGenericCount } = useMemo(() => {
     if (!showAllPackets) {
-      return filteredPackets.map((p): DisplayPacket => ({
-        kind: 'bgp',
-        packet: p,
-        timestamp: p.timestamp,
-      }))
+      return {
+        displayPackets: filteredPackets as readonly DisplayPacket[],
+        displayBgpCount: filteredPackets.length,
+        displayGenericCount: 0,
+      }
     }
 
     const bgpMap = new Map<number, BgpPacket>()
@@ -294,17 +293,21 @@ function MessagesView({ linked }: { linked: boolean }) {
     const kept = filterActive ? new Set(filteredPackets.map((p) => p.frameIndex)) : null
 
     const rows: DisplayPacket[] = []
+    let bgpCount = 0
+    let genericCount = 0
     for (const gp of scopedAllPackets) {
       const bgpPacket = bgpMap.get(gp.frameIndex)
       if (bgpPacket) {
         if (kept && !kept.has(gp.frameIndex)) continue
-        rows.push({ kind: 'bgp', packet: bgpPacket, timestamp: gp.timestamp })
+        rows.push(bgpPacket)
+        bgpCount++
       } else {
         if (filterActive && !matchTransportFrame(gp, parsedQuery)) continue
-        rows.push({ kind: 'generic', packet: gp, timestamp: gp.timestamp })
+        rows.push(gp)
+        genericCount++
       }
     }
-    return rows
+    return { displayPackets: rows, displayBgpCount: bgpCount, displayGenericCount: genericCount }
   }, [filteredPackets, packets, scopedAllPackets, showAllPackets, filterActive, parsedQuery])
 
   // Set initial selection from URL: `?selected=` indexes the BGP packet array,
@@ -323,7 +326,7 @@ function MessagesView({ linked }: { linked: boolean }) {
 
     const targetPacket = packets[originalIdx]
     if (settleUnreachable(targetPacket, selectionAppliedRef)) return
-    const displayIdx = displayPackets.findIndex((p) => p.packet.frameIndex === targetPacket.frameIndex)
+    const displayIdx = findIndexByFrame(displayPackets, targetPacket.frameIndex)
     if (displayIdx < 0) return
 
     selectionAppliedRef.current = true
@@ -342,9 +345,9 @@ function MessagesView({ linked }: { linked: boolean }) {
     const previous = previousDisplayRef.current
     previousDisplayRef.current = displayPackets
     if (previous === displayPackets || selectedPacketIndex === null) return
-    const frame = previous[selectedPacketIndex]?.packet.frameIndex
+    const frame = previous[selectedPacketIndex]?.frameIndex
     if (frame === undefined) return
-    const index = displayPackets.findIndex((p) => p.packet.frameIndex === frame)
+    const index = findIndexByFrame(displayPackets, frame)
     if (index !== selectedPacketIndex) selectPacket(index >= 0 ? index : null)
     // Only a change of rows moves the selection; the selection changing on its
     // own is the reader's doing.
@@ -367,9 +370,10 @@ function MessagesView({ linked }: { linked: boolean }) {
     const frameIndex = parseInt(requested, 10)
     if (isNaN(frameIndex)) return
 
-    const target = allPackets.find((p) => p.frameIndex === frameIndex)
+    const targetIdx = findIndexByFrame(allPackets, frameIndex)
+    const target = targetIdx >= 0 ? allPackets[targetIdx] : undefined
     if (target && settleUnreachable(target, frameAppliedRef)) return
-    const displayIdx = displayPackets.findIndex((p) => p.packet.frameIndex === frameIndex)
+    const displayIdx = findIndexByFrame(displayPackets, frameIndex)
     if (displayIdx < 0) return
 
     frameAppliedRef.current = true
@@ -403,7 +407,7 @@ function MessagesView({ linked }: { linked: boolean }) {
   const exportPcap = useCallback(() => {
     if (linkType === null) return
 
-    const wanted = new Set(displayPackets.map((dp) => dp.packet.frameIndex))
+    const wanted = new Set(displayPackets.map((dp) => dp.frameIndex))
     const frames = allPackets.filter((p) => wanted.has(p.frameIndex))
     if (frames.length === 0) return
 
@@ -423,7 +427,7 @@ function MessagesView({ linked }: { linked: boolean }) {
   // Remember this view for the next visit through the header tab. The
   // selection is saved as a frame number, the one address that survives a
   // different filter being applied in between.
-  const selectedFrame = selectedDisplayPacket?.packet.frameIndex
+  const selectedFrame = selectedDisplayPacket?.frameIndex
   useEffect(() => {
     if (packets.length === 0) return
     const next = new URLSearchParams()
@@ -433,8 +437,17 @@ function MessagesView({ linked }: { linked: boolean }) {
     const search = next.toString()
     saveView({ fileName, search: search ? `?${search}` : '' })
   }, [query, showAllPackets, selectedFrame, fileName, packets.length])
-  const selectedBgpPacket = selectedDisplayPacket?.kind === 'bgp' ? selectedDisplayPacket.packet : null
-  const selectedGenericPacket = selectedDisplayPacket?.kind === 'generic' ? selectedDisplayPacket.packet : null
+  const selectedBgpPacket =
+    selectedDisplayPacket && isBgpDisplayPacket(selectedDisplayPacket) ? selectedDisplayPacket : null
+  const selectedGenericPacket =
+    selectedDisplayPacket && !isBgpDisplayPacket(selectedDisplayPacket) ? selectedDisplayPacket : null
+
+  /** Index of `selectedBgpPacket` in the unfiltered `packets` array, looked up once via binary search. */
+  const selectedOrigIndex = useMemo(() => {
+    if (!selectedBgpPacket) return -1
+    const idx = findIndexByFrame(packets, selectedBgpPacket.frameIndex)
+    return idx >= 0 && packets[idx] === selectedBgpPacket ? idx : packets.indexOf(selectedBgpPacket)
+  }, [selectedBgpPacket, packets])
 
   /**
    * A Hold Timer Expired NOTIFICATION is about what did *not* arrive before it,
@@ -445,18 +458,16 @@ function MessagesView({ linked }: { linked: boolean }) {
    * a filter aimed at the NOTIFICATION would have hidden, and the answer must
    * not change with the filter.
    */
-  const holdTimer = useMemo(() => {
-    if (!selectedBgpPacket) return null
-    const index = packets.indexOf(selectedBgpPacket)
-    return index >= 0 ? holdTimerContext(packets, index) : null
-  }, [selectedBgpPacket, packets])
+  const holdTimer = useMemo(
+    () => (selectedOrigIndex >= 0 ? holdTimerContext(packets, selectedOrigIndex) : null),
+    [selectedOrigIndex, packets]
+  )
 
   /** For a KEEPALIVE, measured on the unfiltered list like the hold timer. */
-  const keepalive = useMemo(() => {
-    if (!selectedBgpPacket) return null
-    const index = packets.indexOf(selectedBgpPacket)
-    return index >= 0 ? keepaliveContext(packets, index) : null
-  }, [selectedBgpPacket, packets])
+  const keepalive = useMemo(
+    () => (selectedOrigIndex >= 0 ? keepaliveContext(packets, selectedOrigIndex) : null),
+    [selectedOrigIndex, packets]
+  )
 
   /**
    * The diff either side of the selected ROUTE-REFRESH.
@@ -467,11 +478,10 @@ function MessagesView({ linked }: { linked: boolean }) {
    * also how a capture with several of them picks which interval to compare —
    * the message is the divider.
    */
-  const refreshDiff = useMemo(() => {
-    if (!selectedBgpPacket) return null
-    const index = packets.indexOf(selectedBgpPacket)
-    return index >= 0 ? routeRefreshDiff(packets, index, locale) : null
-  }, [selectedBgpPacket, packets, locale])
+  const refreshDiff = useMemo(
+    () => (selectedOrigIndex >= 0 ? routeRefreshDiff(packets, selectedOrigIndex, locale) : null),
+    [selectedOrigIndex, packets, locale]
+  )
 
   /**
    * The BGP packet before the selected one between the same two addresses.
@@ -480,23 +490,21 @@ function MessagesView({ linked }: { linked: boolean }) {
    * UPDATE".
    */
   const sessionPrevious = useMemo(() => {
-    if (!selectedBgpPacket) return undefined
-    const index = packets.indexOf(selectedBgpPacket)
-    if (index < 0) return undefined
+    if (!selectedBgpPacket || selectedOrigIndex < 0) return undefined
     const { srcIp, dstIp } = selectedBgpPacket
-    for (let i = index - 1; i >= 0; i--) {
+    for (let i = selectedOrigIndex - 1; i >= 0; i--) {
       const p = packets[i]
       if ((p.srcIp === srcIp && p.dstIp === dstIp) || (p.srcIp === dstIp && p.dstIp === srcIp)) return p
     }
     return null
-  }, [selectedBgpPacket, packets])
+  }, [selectedBgpPacket, selectedOrigIndex, packets])
 
   /** Opens a packet named by a diff row, by its index in the unfiltered list. */
   const selectByPacketIndex = useCallback(
     (packetIndex: number) => {
       const target = packets[packetIndex]
       if (!target) return
-      const displayIdx = displayPackets.findIndex((p) => p.packet.frameIndex === target.frameIndex)
+      const displayIdx = findIndexByFrame(displayPackets, target.frameIndex)
       if (displayIdx < 0) return
       selectPacket(displayIdx)
       setHighlightedIndex(displayIdx)
@@ -505,41 +513,13 @@ function MessagesView({ linked }: { linked: boolean }) {
   )
 
   /**
-   * The values seen in the capture for each field, for the + Filter popover —
-   * collected the first time the popover asks, and sorted one field at a time
-   * as it asks for that field.
-   *
-   * This used to be collected and sorted for every field on the first render,
-   * before the packet list could appear. On a capture where every UPDATE has a
-   * prefix of its own that is millions of strings through a locale-aware sort:
-   * eight seconds of frozen page at 50MB, a minute and a half at 200MB, for a
-   * popover most loads never open.
+   * Values seen in the capture for a field, for the + Filter popover.
+   * Shares the same WeakMap cache as the filter box autocomplete (`parser.ts`),
+   * avoiding a second full scan of the capture.
    */
-  const dynamicValues = useMemo(() => {
-    let collected: ReturnType<typeof collectFieldValues> | null = null
-    const sorted = new Map<keyof ReturnType<typeof collectFieldValues>, string[]>()
-    return (field: keyof ReturnType<typeof collectFieldValues>): string[] => {
-      collected ??= collectFieldValues(packets)
-      let values = sorted.get(field)
-      if (!values) {
-        values = Array.from(collected[field]).sort(FIELD_VALUE_ORDER[field])
-        sorted.set(field, values)
-      }
-      return values
-    }
-  }, [packets])
-
-  /** Values seen in the capture for a field, for the + Filter popover. */
   const valuesFor = useCallback(
-    (field: FilterFieldName | 'ip'): string[] => {
-      if (field === 'ip') {
-        return Array.from(new Set([...dynamicValues('src_ip'), ...dynamicValues('dst_ip')]))
-      }
-      const fieldDef = FILTER_FIELDS[field]
-      if (fieldDef.values.length > 0) return fieldDef.values as string[]
-      return field in FIELD_VALUE_ORDER ? dynamicValues(field as keyof typeof FIELD_VALUE_ORDER) : []
-    },
-    [dynamicValues]
+    (field: FilterFieldName | 'ip'): string[] => getFilterFieldValues(packets, field as FilterFieldName),
+    [packets]
   )
 
   const addCondition = useCallback(
@@ -688,10 +668,7 @@ function MessagesView({ linked }: { linked: boolean }) {
                   a short list is not mistaken for a short capture. */}
               {showAllPackets && filterActive && (
                 <span title={t.messages.nonBgpMatchTooltip}>
-                  {t.messages.nonBgpMatchCount(
-                    displayPackets.filter((p) => p.kind === 'bgp').length,
-                    displayPackets.filter((p) => p.kind === 'generic').length
-                  )}
+                  {t.messages.nonBgpMatchCount(displayBgpCount, displayGenericCount)}
                 </span>
               )}
             </span>
@@ -740,7 +717,7 @@ function MessagesView({ linked }: { linked: boolean }) {
             <BackToList onClick={() => selectPacket(null)} />
             <span className="text-xs font-semibold text-strong truncate">
               {selectedDisplayPacket
-                ? t.messages.packetNumber(selectedDisplayPacket.packet.frameIndex)
+                ? t.messages.packetNumber(selectedDisplayPacket.frameIndex)
                 : t.messages.packetDetail}
             </span>
             {selectedBgpPacket && (
@@ -870,116 +847,25 @@ function GenericPacketDetail({ packet }: { packet: GenericPacket }) {
   )
 }
 
-/** How each field's values are ordered in the + Filter popover. */
-const sortIp = (a: string, b: string) => {
-  const aIsV6 = a.includes(':')
-  const bIsV6 = b.includes(':')
-  if (aIsV6 !== bIsV6) return aIsV6 ? 1 : -1
-  return a.localeCompare(b)
-}
-const byNumber = (a: string, b: string) => Number(a) - Number(b)
-/** Default `sort()` order — UTF-16 code units — as these fields have always had. */
-const byCodeUnit = undefined
-const FIELD_VALUE_ORDER = {
-  src_ip: sortIp,
-  dst_ip: sortIp,
-  src_as: byNumber,
-  router_id: byCodeUnit,
-  asn: byNumber,
-  next_hop: sortIp,
-  prefix: sortIp,
-  withdrawn: sortIp,
-  community: byCodeUnit,
-  capability: byCodeUnit,
-} as const
-
-/** Every value each field takes in `packets`. */
-function collectFieldValues(packets: BgpPacket[]) {
-  const values = {
-    src_ip: new Set<string>(),
-    dst_ip: new Set<string>(),
-    src_as: new Set<string>(),
-    router_id: new Set<string>(),
-    asn: new Set<string>(),
-    next_hop: new Set<string>(),
-    prefix: new Set<string>(),
-    withdrawn: new Set<string>(),
-    community: new Set<string>(),
-    capability: new Set<string>(),
+/**
+ * Binary search by `frameIndex` (packets and display rows are in capture order),
+ * with a linear fallback in case a caller ever hands an unsorted list.
+ */
+function findIndexByFrame(list: readonly { frameIndex: number }[], frameIndex: number): number {
+  let lo = 0
+  let hi = list.length - 1
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1
+    const f = list[mid].frameIndex
+    if (f === frameIndex) return mid
+    if (f < frameIndex) lo = mid + 1
+    else hi = mid - 1
   }
-
-  for (const packet of packets) {
-    values.src_ip.add(packet.srcIp)
-    values.dst_ip.add(packet.dstIp)
-
-    for (const msg of packet.messages) {
-      if (msg.type === 'OPEN') {
-        const open = msg as BgpOpenMessage
-        values.src_as.add(String(open.fourByteAs ?? open.myAs))
-        values.router_id.add(open.bgpIdentifier)
-        for (const cap of open.capabilities) {
-          values.capability.add(cap.name)
-        }
-      }
-
-      if (msg.type === 'UPDATE') {
-        const update = msg as BgpUpdateMessage
-
-        // NLRI prefixes (add to both prefix and withdrawn for unified view)
-        for (const p of update.nlri) {
-          const prefixStr = `${p.prefix}/${p.length}`
-          values.prefix.add(prefixStr)
-        }
-        // Withdrawn prefixes (add to both prefix and withdrawn)
-        for (const p of update.withdrawnRoutes) {
-          const prefixStr = `${p.prefix}/${p.length}`
-          values.prefix.add(prefixStr)
-          values.withdrawn.add(prefixStr)
-        }
-
-        // Path attributes
-        for (const attr of update.pathAttributes) {
-          if (attr.parsed?.type === 'AS_PATH') {
-            const asPath = attr.parsed as AsPathAttribute
-            for (const seg of asPath.segments) {
-              for (const asn of seg.asNumbers) {
-                values.asn.add(String(asn))
-              }
-            }
-          }
-          if (attr.parsed?.type === 'NEXT_HOP') {
-            values.next_hop.add((attr.parsed as NextHopAttribute).address)
-          }
-          if (attr.parsed?.type === 'MP_REACH_NLRI') {
-            const mpReach = attr.parsed as MpReachNlriAttribute
-            values.next_hop.add(mpReach.nextHop)
-            for (const p of mpReach.nlri) {
-              values.prefix.add(`${p.prefix}/${p.length}`)
-            }
-          }
-          if (attr.parsed?.type === 'MP_UNREACH_NLRI') {
-            const mpUnreach = attr.parsed as MpUnreachNlriAttribute
-            for (const p of mpUnreach.withdrawnRoutes) {
-              const prefixStr = `${p.prefix}/${p.length}`
-              values.prefix.add(prefixStr)
-              values.withdrawn.add(prefixStr)
-            }
-          }
-          if (attr.parsed?.type === 'COMMUNITIES') {
-            const comm = attr.parsed as CommunitiesAttribute
-            for (const c of comm.communities) {
-              values.community.add(c)
-            }
-          }
-          if (attr.parsed?.type === 'LARGE_COMMUNITIES') {
-            const lcomm = attr.parsed as LargeCommunitiesAttribute
-            for (const c of lcomm.communities) {
-              values.community.add(`${c.globalAdmin}:${c.localData1}:${c.localData2}`)
-            }
-          }
-        }
-      }
+  // Fallback for non-monotonic lists (only if a probe suggests unsorted order)
+  if (list.length > 1 && list[0].frameIndex > list[list.length - 1].frameIndex) {
+    for (let i = 0; i < list.length; i++) {
+      if (list[i].frameIndex === frameIndex) return i
     }
   }
-  return values
+  return -1
 }

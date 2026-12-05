@@ -33,6 +33,12 @@ export interface SessionStateTrack {
   downAt?: Date
 }
 
+interface DirState {
+  sessionKey: string
+  state: SessionState
+  reverse: DirState | null
+}
+
 /**
  * Extract session events from packets
  * Returns events sorted by timestamp
@@ -40,53 +46,59 @@ export interface SessionStateTrack {
 export function extractSessionEvents(packets: BgpPacket[]): SessionEvent[] {
   const events: SessionEvent[] = []
 
-  // Track state for each unidirectional session
-  const sessionStates = new Map<string, SessionState>()
+  // Track state for each unidirectional session via nested Maps so we never
+  // allocate sessionKey/reverseKey/pairKey strings per packet.
+  const bySrc = new Map<string, Map<string, DirState>>()
+  const getDir = (srcIp: string, dstIp: string): DirState => {
+    let dstMap = bySrc.get(srcIp)
+    if (!dstMap) {
+      dstMap = new Map()
+      bySrc.set(srcIp, dstMap)
+    }
+    let dir = dstMap.get(dstIp)
+    if (!dir) {
+      const rev = bySrc.get(dstIp)?.get(srcIp) ?? null
+      dir = { sessionKey: `${srcIp} → ${dstIp}`, state: 'Idle', reverse: rev }
+      if (rev) rev.reverse = dir
+      dstMap.set(dstIp, dir)
+    }
+    return dir
+  }
 
-  // Track bidirectional session state (have we seen OPEN from both sides?)
-  const bidirectionalState = new Map<string, { srcOpen: boolean; dstOpen: boolean; established: boolean }>()
+  let lastSrc: string | null = null
+  let lastDst: string | null = null
+  let lastDir: DirState | null = null
 
   for (const packet of packets) {
     const { srcIp, dstIp, timestamp } = packet
-    const sessionKey = `${srcIp} → ${dstIp}`
-    const reverseKey = `${dstIp} → ${srcIp}`
-    const pairKey = [srcIp, dstIp].sort().join('-')
-
-    // Initialize bidirectional tracking
-    if (!bidirectionalState.has(pairKey)) {
-      bidirectionalState.set(pairKey, { srcOpen: false, dstOpen: false, established: false })
-    }
-    const pairState = bidirectionalState.get(pairKey)!
-
-    // Initialize session state
-    if (!sessionStates.has(sessionKey)) {
-      sessionStates.set(sessionKey, 'Idle')
+    let dir: DirState
+    if (srcIp === lastSrc && dstIp === lastDst) {
+      dir = lastDir!
+    } else {
+      dir = getDir(srcIp, dstIp)
+      lastSrc = srcIp
+      lastDst = dstIp
+      lastDir = dir
     }
 
     for (const message of packet.messages) {
-      const currentState = sessionStates.get(sessionKey)!
+      const currentState = dir.state
 
       switch (message.type) {
         case 'OPEN': {
           const openMsg = message as BgpOpenMessage
 
-          // Mark this direction has sent OPEN
-          if (srcIp < dstIp) {
-            pairState.srcOpen = true
-          } else {
-            pairState.dstOpen = true
-          }
-
           // Check if we've seen OPEN from the other side
-          const reverseState = sessionStates.get(reverseKey)
-          const hasReverseOpen = reverseState === 'OpenSent' || reverseState === 'OpenConfirm' || reverseState === 'Established'
+          const reverseState = dir.reverse?.state
+          const hasReverseOpen =
+            reverseState === 'OpenSent' || reverseState === 'OpenConfirm' || reverseState === 'Established'
 
           const newState: SessionState = hasReverseOpen ? 'OpenConfirm' : 'OpenSent'
-          sessionStates.set(sessionKey, newState)
+          dir.state = newState
 
           events.push({
             timestamp,
-            sessionKey,
+            sessionKey: dir.sessionKey,
             srcIp,
             dstIp,
             eventType: 'OPEN_SENT',
@@ -102,12 +114,11 @@ export function extractSessionEvents(packets: BgpPacket[]): SessionEvent[] {
         case 'KEEPALIVE': {
           // First KEEPALIVE after OPEN means established
           if (currentState === 'OpenSent' || currentState === 'OpenConfirm') {
-            sessionStates.set(sessionKey, 'Established')
-            pairState.established = true
+            dir.state = 'Established'
 
             events.push({
               timestamp,
-              sessionKey,
+              sessionKey: dir.sessionKey,
               srcIp,
               dstIp,
               eventType: 'KEEPALIVE',
@@ -120,16 +131,16 @@ export function extractSessionEvents(packets: BgpPacket[]): SessionEvent[] {
 
         case 'NOTIFICATION': {
           const notifMsg = message as BgpNotificationMessage
-          sessionStates.set(sessionKey, 'Down')
+          dir.state = 'Down'
 
           // Also mark reverse session as down
-          if (sessionStates.has(reverseKey)) {
-            sessionStates.set(reverseKey, 'Down')
+          if (dir.reverse) {
+            dir.reverse.state = 'Down'
           }
 
           events.push({
             timestamp,
-            sessionKey,
+            sessionKey: dir.sessionKey,
             srcIp,
             dstIp,
             eventType: 'NOTIFICATION',
@@ -147,10 +158,10 @@ export function extractSessionEvents(packets: BgpPacket[]): SessionEvent[] {
           // UPDATE only makes sense if established, but we'll record first UPDATE
           if (currentState !== 'Established') {
             // Implicit establishment if we see UPDATE without seeing KEEPALIVE
-            sessionStates.set(sessionKey, 'Established')
+            dir.state = 'Established'
             events.push({
               timestamp,
-              sessionKey,
+              sessionKey: dir.sessionKey,
               srcIp,
               dstIp,
               eventType: 'UPDATE',
@@ -174,19 +185,22 @@ export function groupEventsBySession(events: SessionEvent[]): Map<string, Sessio
 
   for (const event of events) {
     // Create canonical session key (sorted IPs)
-    const pairKey = [event.srcIp, event.dstIp].sort().join(' ↔ ')
+    const ordered = event.srcIp <= event.dstIp
+    const ipA = ordered ? event.srcIp : event.dstIp
+    const ipB = ordered ? event.dstIp : event.srcIp
+    const pairKey = `${ipA} ↔ ${ipB}`
 
-    if (!tracks.has(pairKey)) {
-      tracks.set(pairKey, {
+    let track = tracks.get(pairKey)
+    if (!track) {
+      track = {
         sessionKey: pairKey,
-        srcIp: event.srcIp < event.dstIp ? event.srcIp : event.dstIp,
-        dstIp: event.srcIp < event.dstIp ? event.dstIp : event.srcIp,
+        srcIp: ipA,
+        dstIp: ipB,
         events: [],
         currentState: 'Idle',
-      })
+      }
+      tracks.set(pairKey, track)
     }
-
-    const track = tracks.get(pairKey)!
     track.events.push(event)
 
     // Always update to the latest state (events are sorted by time)

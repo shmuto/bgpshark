@@ -1,15 +1,22 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import { useApp } from '../context/AppContext'
-import { useWorkspace } from '../context/WorkspaceContext'
+import { BACKGROUND_FINDINGS_MIN_PACKETS, useWorkspace } from '../context/WorkspaceContext'
 import { useAutoSelectFirst } from '../hooks/useAutoSelectFirst'
 import { useIsCompact } from '../hooks/useMediaQuery'
 import { BackToList, PaneDivider } from '../components/common'
 import { useSplitPane } from '../hooks/useSplitPane'
 import { useVirtualRows } from '../hooks/useVirtualRows'
-import { prefixStatsFor, routeStatsByKey, type PrefixEvent, type PrefixStats } from '../lib/bgp/prefix-stats'
+import {
+  hasPrefixStats,
+  prefixStatsFor,
+  prefixStatsForAsync,
+  routeStatsByKey,
+  type PrefixEvent,
+  type PrefixStats,
+} from '../lib/bgp/prefix-stats'
 import { runInSlices, sortWork } from '../lib/sliced'
-import { contains, equals, parsePrefix, type ParsedPrefix } from '../lib/net/prefix'
+import { contains, equals, ipv4Bits, parsePrefix, type ParsedPrefix } from '../lib/net/prefix'
 import { formatDelta, formatTimeOfDayUtc } from '../lib/format-time'
 import { collapsePrepends, formatAsPath } from '../lib/bgp/as-path-display'
 import { useI18n } from '../i18n'
@@ -76,6 +83,7 @@ const SEARCH_DEBOUNCE_MS = 200
  * it is being sorted, until the sorted one is ready (`sortWork`).
  */
 const SYNC_SORT_MAX_ROUTES = 50_000
+const EMPTY_STATS: PrefixStats[] = []
 
 function isSortColumn(value: string | null): value is SortColumn {
   return value !== null && value in DEFAULT_DIRECTION
@@ -172,7 +180,39 @@ export function RoutesPage() {
 
   // The one pass over the capture. Searching and sorting work on the result, so
   // typing in the box or clicking a header never walks the packets again.
-  const prefixStats = useMemo(() => prefixStatsFor(scopedPackets), [scopedPackets])
+  // When the capture is large and the background task has not cached stats yet,
+  // compute them in slices so opening Routes or changing the time window does
+  // not freeze the page. Keep showing the previous stats from the same capture
+  // until the new slice completes so dragging the time window never flashes an
+  // empty table.
+  const needsAsyncStats =
+    scopedPackets.length > BACKGROUND_FINDINGS_MIN_PACKETS && !hasPrefixStats(scopedPackets)
+  const syncPrefixStats = useMemo(
+    () => (needsAsyncStats ? null : prefixStatsFor(scopedPackets)),
+    [needsAsyncStats, scopedPackets]
+  )
+  const [asyncPrefixStats, setAsyncPrefixStats] = useState<{
+    capture: typeof packets
+    input: typeof scopedPackets
+    stats: PrefixStats[]
+  } | null>(null)
+  useEffect(() => {
+    if (!needsAsyncStats) return
+    const controller = new AbortController()
+    void prefixStatsForAsync(scopedPackets, controller.signal).then((stats) => {
+      if (stats) setAsyncPrefixStats({ capture: packets, input: scopedPackets, stats })
+    })
+    return () => controller.abort()
+  }, [needsAsyncStats, packets, scopedPackets])
+  const statsPending =
+    needsAsyncStats && !(asyncPrefixStats && asyncPrefixStats.input === scopedPackets)
+  const fallbackStats =
+    asyncPrefixStats && asyncPrefixStats.capture === packets
+      ? asyncPrefixStats.stats
+      : hasPrefixStats(packets)
+        ? prefixStatsFor(packets)
+        : EMPTY_STATS
+  const prefixStats = syncPrefixStats ?? fallbackStats
 
   /** Decide what kind of search the text is before matching anything against it. */
   const search = useMemo((): Search | null => {
@@ -205,7 +245,37 @@ export function RoutesPage() {
       case 'asn':
         return prefixStats.filter(stat => stat.asns.includes(search.asn))
 
-      case 'prefix':
+      case 'prefix': {
+        // Fast IPv4 path: compare 32-bit integers directly from `stat.key`
+        // without touching `stat.parsed` (which would allocate a ParsedPrefix
+        // + BigInt per route across millions of routes).
+        if (search.prefix.family === 4) {
+          const qLen = search.prefix.length
+          const qMask = qLen === 0 ? 0 : (~0 << (32 - qLen)) >>> 0
+          const qBits = (Number(search.prefix.bits) & qMask) >>> 0
+          return prefixStats.filter((stat) => {
+            const slash = stat.key.indexOf('/')
+            if (slash <= 0) return false
+            const bits = ipv4Bits(stat.key.slice(0, slash))
+            if (bits < 0) return false
+            const len = Number(stat.key.slice(slash + 1))
+            if (!Number.isInteger(len) || len < 0 || len > 32) return false
+            switch (matchMode) {
+              case 'exact': {
+                const mask = len === 0 ? 0 : (~0 << (32 - len)) >>> 0
+                return len === qLen && ((bits & mask) >>> 0) === qBits
+              }
+              case 'subnets':
+                return len >= qLen && ((bits & qMask) >>> 0) === qBits
+              case 'supernets': {
+                if (len > qLen) return false
+                if (len === 0) return true
+                const mask = (~0 << (32 - len)) >>> 0
+                return ((qBits & mask) >>> 0) === ((bits & mask) >>> 0)
+              }
+            }
+          })
+        }
         return prefixStats.filter(stat => {
           if (!stat.parsed) return false
           // A bare address is its own /32 and follows the same direction as
@@ -219,6 +289,7 @@ export function RoutesPage() {
               return contains(stat.parsed, search.prefix)
           }
         })
+      }
 
       case 'text':
         return prefixStats.filter(stat => stat.key.toLowerCase().includes(search.text))
@@ -237,19 +308,31 @@ export function RoutesPage() {
      * to chance, and it stays a busiest-first tiebreak whichever way the column
      * itself is pointing.
      */
+    const compareKey = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0)
     const tiebreak = (a: PrefixStats, b: PrefixStats) =>
-      b.eventCount - a.eventCount || a.key.localeCompare(b.key)
+      b.eventCount - a.eventCount || compareKey(a.key, b.key)
 
     return (a: PrefixStats, b: PrefixStats): number => {
       switch (sortColumn) {
-        case 'prefix':
+        case 'prefix': {
           // Numeric order, so 10.0.9.0/24 comes before 10.0.12.0/24 rather than
-          // after it the way a string comparison would have it. Prefixes with no
-          // parsed form keep a stable place at the end.
-          if (!a.parsed || !b.parsed) return a.key.localeCompare(b.key) * factor
+          // after it the way a string comparison would have it. Fast IPv4 path
+          // avoids materializing `stat.parsed` (BigInt) across millions of routes.
+          const aSlash = a.key.indexOf('/')
+          const bSlash = b.key.indexOf('/')
+          const aV4 = aSlash > 0 ? ipv4Bits(a.key.slice(0, aSlash)) : -1
+          const bV4 = bSlash > 0 ? ipv4Bits(b.key.slice(0, bSlash)) : -1
+          if (aV4 >= 0 && bV4 >= 0) {
+            if (aV4 !== bV4) return (aV4 < bV4 ? -1 : 1) * factor
+            const aLen = Number(a.key.slice(aSlash + 1))
+            const bLen = Number(b.key.slice(bSlash + 1))
+            return (aLen - bLen) * factor || tiebreak(a, b)
+          }
+          if (!a.parsed || !b.parsed) return compareKey(a.key, b.key) * factor
           if (a.parsed.family !== b.parsed.family) return (a.parsed.family - b.parsed.family) * factor
           if (a.parsed.bits !== b.parsed.bits) return (a.parsed.bits < b.parsed.bits ? -1 : 1) * factor
           return (a.parsed.length - b.parsed.length) * factor || tiebreak(a, b)
+        }
         case 'lastSeen':
           return (a.lastSeenMs - b.lastSeenMs) * factor || tiebreak(a, b)
         default:
@@ -282,7 +365,7 @@ export function RoutesPage() {
     slicedSort && slicedSort.input === filteredPrefixes && slicedSort.compare === compareRoutes
       ? slicedSort.sorted
       : null
-  const sorting = largeList && slicedSorted === null
+  const sorting = statsPending || (largeList && slicedSorted === null)
   const sortedPrefixes = syncSorted ?? slicedSorted ?? filteredPrefixes
 
   // Only the rows near the viewport are mounted: a busy capture holds tens of
@@ -355,71 +438,79 @@ export function RoutesPage() {
   }
 
   /**
-   * EVPN routes carry a Route Distinguisher and nothing else does, so the
-   * column only appears when the selected route has one. On a MAC move it is
-   * the column that tells the story: the RD changes and the MAC does not.
+   * Optional Route History columns, each shown only when the selected route
+   * carries it (or, for ORIGIN, when it varies). Computed in one memoized pass
+   * over `selectedHistory`.
    */
-  const showRdColumn = selectedHistory?.some((event) => event.rd) ?? false
-
-  /**
-   * The best-path attributes, each shown only when the selected route actually
-   * carries it.
-   *
-   * Four more columns on every route would be four columns of `-` on most of
-   * them: LOCAL_PREF is iBGP-only, MED is optional, and plenty of captures have
-   * neither. Showing a column only when it has something to say keeps the
-   * comparison — two peers announcing the same prefix, side by side — narrow
-   * enough to read across.
-   */
-  const showMedColumn =
-    selectedHistory?.some((event) => event.med !== undefined) ?? false
-  const showLocalPrefColumn =
-    selectedHistory?.some((event) => event.localPref !== undefined) ?? false
-  /**
-   * ORIGIN earns a column only when it *varies*. It is IGP on almost every route
-   * in practice, and a column of identical values costs width that MED,
-   * LOCAL_PREF and the communities need — those are what decide a best path
-   * argument. When it does differ between two announcements it is suddenly the
-   * interesting column, and then it appears.
-   */
-  const showOriginColumn =
-    new Set(
-      selectedHistory
-        ?.filter((event) => event.origin !== undefined)
-        .map((event) => event.origin)
-    ).size > 1
-  const showCommunitiesColumn =
-    selectedHistory?.some((event) => (event.communities?.length ?? 0) > 0) ?? false
-  /**
-   * The ADD-PATH Path Identifier, shown only on a route that has one — which is
-   * to say only on a session that negotiated ADD-PATH for this family.
-   *
-   * It earns a column because without it two rows of this table can be
-   * identical in every visible field and still be different routes: same
-   * prefix, same peer, same time, two paths. A withdraw of one of them then
-   * reads as the prefix going away, which is the wrong answer and an
-   * unarguable-looking one.
-   */
-  const showPathIdColumn =
-    selectedHistory?.some((event) => event.pathId !== undefined) ?? false
-
-  /**
-   * Who each event was sent to, shown once some peer in this history sends
-   * the route to more than one neighbour — a route server or a route
-   * reflector. Without it, two of the server's announcements with different
-   * AS_PATHs read as one peer changing its path, when each went to a
-   * different member under that member's policy; on an ordinary peering the
-   * receiver is the other end and the column would only repeat it.
-   */
-  const showToColumn = useMemo(() => {
+  const {
+    showRdColumn,
+    showMedColumn,
+    showLocalPrefColumn,
+    showOriginColumn,
+    showCommunitiesColumn,
+    showPathIdColumn,
+    showToColumn,
+    historyColCount,
+  } = useMemo(() => {
+    let rd = false
+    let med = false
+    let localPref = false
+    let firstOrigin: string | undefined
+    let originVaries = false
+    let communities = false
+    let pathId = false
+    let multipleReceivers = false
     const receivers = new Map<string, string>()
+
     for (const event of selectedHistory ?? []) {
-      const known = receivers.get(event.source)
-      if (known === undefined) receivers.set(event.source, event.destination)
-      else if (known !== event.destination) return true
+      if (!rd && event.rd) rd = true
+      if (!med && event.med !== undefined) med = true
+      if (!localPref && event.localPref !== undefined) localPref = true
+      if (!originVaries && event.origin !== undefined) {
+        if (firstOrigin === undefined) firstOrigin = event.origin
+        else if (event.origin !== firstOrigin) originVaries = true
+      }
+      if (!communities && (event.communities?.length ?? 0) > 0) communities = true
+      if (!pathId && event.pathId !== undefined) pathId = true
+      if (!multipleReceivers) {
+        const known = receivers.get(event.source)
+        if (known === undefined) receivers.set(event.source, event.destination)
+        else if (known !== event.destination) multipleReceivers = true
+      }
     }
-    return false
+
+    const colCount =
+      6 +
+      (pathId ? 1 : 0) +
+      (rd ? 1 : 0) +
+      (multipleReceivers ? 1 : 0) +
+      (med ? 1 : 0) +
+      (localPref ? 1 : 0) +
+      (originVaries ? 1 : 0) +
+      (communities ? 1 : 0)
+
+    return {
+      showRdColumn: rd,
+      showMedColumn: med,
+      showLocalPrefColumn: localPref,
+      showOriginColumn: originVaries,
+      showCommunitiesColumn: communities,
+      showPathIdColumn: pathId,
+      showToColumn: multipleReceivers,
+      historyColCount: colCount,
+    }
   }, [selectedHistory])
+
+  const orderedHistory = useMemo(
+    () =>
+      !selectedHistory
+        ? []
+        : historyOrder === 'asc'
+          ? selectedHistory
+          : selectedHistory.slice().reverse(),
+    [selectedHistory, historyOrder]
+  )
+  const historyRows = useVirtualRows(orderedHistory.length)
 
   const matchModes: { value: MatchMode; label: string; hint: string }[] = [
     { value: 'exact', label: rt.matchExact, hint: rt.matchExactHint },
@@ -618,7 +709,7 @@ export function RoutesPage() {
             </table>
             {sortedPrefixes.length === 0 && (
               <div className="text-center text-dim py-8">
-                {rt.noPrefixesFound}
+                {statsPending ? rt.sorting : rt.noPrefixesFound}
               </div>
             )}
           </div>
@@ -649,10 +740,10 @@ export function RoutesPage() {
               {rt.routeHistory(selectedPrefix)}
             </h2>
           </div>
-          <div className="flex-1 overflow-auto">
+          <div ref={historyRows.containerRef} onScroll={historyRows.onScroll} className="flex-1 overflow-auto">
             {selectedPrefixStats ? (
               <table className="w-full text-xs">
-                <thead className="bg-surface-sunken sticky top-0">
+                <thead ref={historyRows.measureHeaderRef} className="bg-surface-sunken sticky top-0">
                   <tr className="text-left text-muted">
                     <th
                       className="px-3 py-1.5 font-medium whitespace-nowrap"
@@ -718,17 +809,21 @@ export function RoutesPage() {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-hair">
+                  {historyRows.topSpacerHeight > 0 && (
+                    <tr aria-hidden="true" style={{ height: historyRows.topSpacerHeight }}>
+                      <td colSpan={historyColCount} style={{ padding: 0, border: 0 }} />
+                    </tr>
+                  )}
                   {/* Whichever way the rows run, the gap on a row is the one
                       back to the event before it in time — the wait that
                       produced it. */}
-                  {(historyOrder === 'asc'
-                    ? (selectedHistory ?? [])
-                    : (selectedHistory ?? []).slice().reverse()
-                  ).map((event, idx, rows) => {
-                    const earlier = historyOrder === 'asc' ? rows[idx - 1] : rows[idx + 1]
+                  {orderedHistory.slice(historyRows.startIndex, historyRows.endIndex).map((event, i) => {
+                    const idx = historyRows.startIndex + i
+                    const earlier = historyOrder === 'asc' ? orderedHistory[idx - 1] : orderedHistory[idx + 1]
                     return (
                     <tr
                       key={idx}
+                      ref={i === 0 ? historyRows.measureRowRef : undefined}
                       onClick={() => handleHistoryClick(event)}
                       className="cursor-pointer hover:bg-surface-sunken"
                     >
@@ -784,6 +879,11 @@ export function RoutesPage() {
                     </tr>
                     )
                   })}
+                  {historyRows.bottomSpacerHeight > 0 && (
+                    <tr aria-hidden="true" style={{ height: historyRows.bottomSpacerHeight }}>
+                      <td colSpan={historyColCount} style={{ padding: 0, border: 0 }} />
+                    </tr>
+                  )}
                 </tbody>
               </table>
             ) : (

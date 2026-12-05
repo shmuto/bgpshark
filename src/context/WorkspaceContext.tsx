@@ -83,18 +83,6 @@ const SEVERITY_RANK: Record<AlertSeverity, number> = { critical: 0, warning: 1, 
  */
 export const BACKGROUND_FINDINGS_MIN_PACKETS = 20_000
 
-function latestAsByAddress(packets: BgpPacket[]): Map<string, number> {
-  const asByIp = new Map<string, number>()
-  for (const packet of packets) {
-    for (const msg of packet.messages) {
-      if (msg.type !== 'OPEN') continue
-      const open = msg as BgpOpenMessage
-      asByIp.set(packet.srcIp, open.fourByteAs ?? open.myAs)
-    }
-  }
-  return asByIp
-}
-
 /** What the session list counts per peering, which does not change with the findings. */
 interface SessionCounts {
   /** BGP messages per `peeringKey`, with TCP-only peerings on port 179 at 0. */
@@ -114,6 +102,7 @@ interface SessionCounts {
  */
 function countSessions(packets: BgpPacket[], allPackets: GenericPacket[]): SessionCounts {
   const messages = new Map<string, number>()
+  const asByIp = new Map<string, number>()
   let lastSrc: string | null = null
   let lastDst: string | null = null
   let key = ''
@@ -124,6 +113,12 @@ function countSessions(packets: BgpPacket[], allPackets: GenericPacket[]): Sessi
       key = peeringKey(lastSrc, lastDst)
     }
     messages.set(key, (messages.get(key) ?? 0) + packet.messages.length)
+    for (const msg of packet.messages) {
+      if (msg.type === 'OPEN') {
+        const open = msg as BgpOpenMessage
+        asByIp.set(packet.srcIp, open.fourByteAs ?? open.myAs)
+      }
+    }
   }
   lastSrc = lastDst = null
   for (const frame of allPackets) {
@@ -135,7 +130,7 @@ function countSessions(packets: BgpPacket[], allPackets: GenericPacket[]): Sessi
     }
     if (!messages.has(key)) messages.set(key, 0)
   }
-  return { messages, asByIp: latestAsByAddress(packets) }
+  return { messages, asByIp }
 }
 
 /**
@@ -195,10 +190,13 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     if (requestedScope) setScope(requestedScope)
   }, [requestedScope])
 
-  const sessionPackets = useMemo(
-    () => (scope ? packets.filter((p) => peeringKey(p.srcIp, p.dstIp) === scope) : packets),
-    [packets, scope]
-  )
+  const scopePair = useMemo(() => (scope ? peeringAddresses(scope) : null), [scope])
+
+  const sessionPackets = useMemo(() => {
+    if (!scopePair) return packets
+    const [a, b] = scopePair
+    return packets.filter((p) => (p.srcIp === a && p.dstIp === b) || (p.srcIp === b && p.dstIp === a))
+  }, [packets, scopePair])
 
   // On a large capture, work the findings out in the background — the whole
   // capture's, and the chosen session's — and only then read them, from the
@@ -249,15 +247,16 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     () => (range ? sessionPackets.filter((p) => inRange(p.timestamp, range)) : sessionPackets),
     [sessionPackets, range]
   )
-  const scopedAllPackets = useMemo(
-    () =>
-      scope || range
-        ? allPackets.filter(
-            (p) => (!scope || peeringKey(p.srcIp, p.dstIp) === scope) && (!range || inRange(p.timestamp, range))
-          )
-        : allPackets,
-    [allPackets, scope, range]
-  )
+  const scopedAllPackets = useMemo(() => {
+    if (!scopePair && !range) return allPackets
+    const a = scopePair?.[0]
+    const b = scopePair?.[1]
+    return allPackets.filter(
+      (p) =>
+        (!scopePair || (p.srcIp === a && p.dstIp === b) || (p.srcIp === b && p.dstIp === a)) &&
+        (!range || inRange(p.timestamp, range))
+    )
+  }, [allPackets, scopePair, range])
 
   const value = useMemo(
     () => ({

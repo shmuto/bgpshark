@@ -127,7 +127,9 @@ export class SharedDecodedValues {
   /** One table per attribute type, so that ORIGINs that always repeat keep sharing while AS_PATHs that never do rest. */
   private attributeTables = new Map<number, SharedTable<string | number, BgpPathAttribute>>()
   readonly ipv4Prefixes = new Ipv4PrefixCache()
+  readonly addPathIpv4Prefixes = new Ipv4AddPathPrefixCache()
   readonly otherPrefixes = new SharedTable<string, BgpPrefix>()
+  readonly evpnRoutes = new SharedTable<string, BgpPrefix>()
 
   attributes(typeCode: number): SharedTable<string | number, BgpPathAttribute> {
     let table = this.attributeTables.get(typeCode)
@@ -231,6 +233,91 @@ class Ipv4PrefixCache {
     for (let slot = 0; slot < lengths.length; slot += 2) {
       for (const at of [slot + 1, slot]) {
         if (lengths[at] !== 0) this.set(addresses[at], lengths[at] - 1, values[at]!)
+      }
+    }
+  }
+}
+
+/**
+ * Two-way set-associative cache for IPv4 prefixes with a 32-bit ADD-PATH
+ * Path Identifier. Lazily allocated on first `set` so captures without
+ * ADD-PATH pay nothing.
+ */
+class Ipv4AddPathPrefixCache {
+  private static readonly INITIAL_BITS = 14
+  private static readonly MAX_BITS = 20
+  private bits = 0
+  private lengths: Uint8Array | null = null
+  private addresses: Int32Array | null = null
+  private pathIds: Uint32Array | null = null
+  private values: Array<BgpPrefix | undefined> | null = null
+  private filled = 0
+
+  private slot(address: number, length: number, pathId: number): number {
+    let h = address ^ Math.imul(length, 0x27d4eb2d) ^ Math.imul(pathId, 0x165667b1)
+    h ^= h >>> 16
+    h = Math.imul(h, 0x85ebca6b)
+    h ^= h >>> 13
+    h = Math.imul(h, 0xc2b2ae35)
+    h ^= h >>> 16
+    return h & ((1 << this.bits) - 2)
+  }
+
+  private matches(slot: number, address: number, length: number, pathId: number): boolean {
+    return (
+      this.lengths![slot] === length + 1 &&
+      this.addresses![slot] === address &&
+      this.pathIds![slot] === pathId
+    )
+  }
+
+  get(address: number, length: number, pathId: number): BgpPrefix | undefined {
+    if (!this.lengths) return undefined
+    const slot = this.slot(address, length, pathId)
+    if (this.matches(slot, address, length, pathId)) return this.values![slot]
+    if (this.matches(slot + 1, address, length, pathId)) return this.values![slot + 1]
+    return undefined
+  }
+
+  set(address: number, length: number, pathId: number, prefix: BgpPrefix): BgpPrefix {
+    if (!this.lengths) {
+      this.bits = Ipv4AddPathPrefixCache.INITIAL_BITS
+      const cap = 1 << this.bits
+      this.lengths = new Uint8Array(cap)
+      this.addresses = new Int32Array(cap)
+      this.pathIds = new Uint32Array(cap)
+      this.values = new Array(cap)
+    } else if (this.filled * 2 > this.lengths.length && this.bits < Ipv4AddPathPrefixCache.MAX_BITS) {
+      this.grow()
+    }
+    const slot = this.slot(address, length, pathId)
+    if (this.lengths[slot + 1] === 0) this.filled++
+    this.lengths[slot + 1] = this.lengths[slot]
+    this.addresses![slot + 1] = this.addresses![slot]
+    this.pathIds![slot + 1] = this.pathIds![slot]
+    this.values![slot + 1] = this.values![slot]
+    this.lengths[slot] = length + 1
+    this.addresses![slot] = address
+    this.pathIds![slot] = pathId
+    this.values![slot] = prefix
+    return prefix
+  }
+
+  private grow(): void {
+    const lengths = this.lengths!
+    const addresses = this.addresses!
+    const pathIds = this.pathIds!
+    const values = this.values!
+    this.bits++
+    const cap = 1 << this.bits
+    this.lengths = new Uint8Array(cap)
+    this.addresses = new Int32Array(cap)
+    this.pathIds = new Uint32Array(cap)
+    this.values = new Array(cap)
+    this.filled = 0
+    for (let slot = 0; slot < lengths.length; slot += 2) {
+      for (const at of [slot + 1, slot]) {
+        if (lengths[at] !== 0) this.set(addresses[at], lengths[at] - 1, pathIds[at], values[at]!)
       }
     }
   }

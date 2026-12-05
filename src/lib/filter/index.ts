@@ -1,4 +1,16 @@
-export { parseQuery, matchPacket, filterPacketsWork, matchTransportFrame, getSuggestions, FILTER_FIELDS, tokenize, describeParseError } from './parser'
+export {
+  parseQuery,
+  matchPacket,
+  filterPacketsWork,
+  matchTransportFrame,
+  getSuggestions,
+  getFilterFieldValues,
+  hasFilterValues,
+  filterValuesForAsync,
+  FILTER_FIELDS,
+  tokenize,
+  describeParseError,
+} from './parser'
 export type {
   Expression,
   Comparison,
