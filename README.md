@@ -99,7 +99,7 @@ flowchart LR
 
 Everything runs in the browser tab. The packet list appears as soon as decoding finishes. Filter expressions parse once into an AST and run in memory, in slices on large captures. DuckDB is started and filled only when the SQL Console is opened, so every other screen works without it.
 
-**See [docs/architecture.md](docs/architecture.md)** for diagrams of the load pipeline, decoding layers, state machines, filtering, DuckDB tables, findings pipeline, routes, Capture Builder and CI.
+The architecture and design notes that used to live in `docs/` were removed after an evaluation showed they did not improve changes made with them; the rules they stated are now lints and tests. They remain readable at [b3ef274/docs](https://github.com/shmuto/bgpshark/tree/b3ef274/docs).
 
 | Path | Contents |
 |------|----------|
@@ -115,14 +115,10 @@ Everything runs in the browser tab. The packet list appears as soon as decoding 
 | `src/hooks/` | React hooks for analysis, filtering, theme, split panes, and column settings |
 | `src/i18n/` | UI strings and Japanese NOTIFICATION hints |
 | `testlab/` | ContainerLab topology, fault scenarios (`scenarios.ts`), one-off capture CLI (`pcap.ts`), large-capture benchmarks, screenshot & OG image scripts |
-| `docs/` | Architecture diagrams, technical design, DuckDB decision record, troubleshooting scenario assessment |
+| `docs/images/` | Images used by this README |
 
 ## Documentation & test lab
 
-- [docs/architecture.md](docs/architecture.md) — Architecture diagrams: module layers, load pipeline, filtering, findings, CI ([日本語](docs/architecture.ja.md))
-- [docs/design.md](docs/design.md) — Requirements, alert specifications, and technical design
-- [docs/troubleshooting-scenarios.md](docs/troubleshooting-scenarios.md) — Fourteen BGP fault scenarios and coverage assessment
-- [docs/design-duckdb-wasm.md](docs/design-duckdb-wasm.md) — Architectural record for the DuckDB WASM integration
 - [testlab/README.md](testlab/README.md) — ContainerLab topology, synthetic scenario captures, and manual screenshot generation
 
 ## Deployment

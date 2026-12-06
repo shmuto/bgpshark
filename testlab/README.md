@@ -4,10 +4,10 @@ Tools and lab setup for generating BGP packet captures and manual screenshots.
 
 ## Quick synthetic fault captures
 
-To generate 14 targeted BGP fault captures immediately without Docker or SR Linux images, use `scenarios.ts` (built on `src/lib/build` and documented in [`docs/troubleshooting-scenarios.md`](../docs/troubleshooting-scenarios.md)):
+To generate the targeted BGP fault captures immediately without Docker or SR Linux images, use `scenarios.ts` (built on `src/lib/build`; which findings each must raise is pinned in `tests/lib/dashboard/scenario-matrix.test.ts`):
 
 ```bash
-bun run testlab/scenarios.ts          # generate all 14 captures into testlab/scenarios/
+bun run testlab/scenarios.ts          # generate every capture into testlab/scenarios/
 bun run testlab/scenarios.ts s3 s11   # generate specific scenarios only
 ```
 

@@ -8,9 +8,8 @@
  * answer: when a scenario says the hold timer expired 90 seconds after the last
  * KEEPALIVE, that is a fact you can check the dashboard against.
  *
- * `docs/troubleshooting-scenarios.md` is the other half of this file: what each
- * scenario is, what you would want to learn from its capture, and what BGPShark
- * currently says about it.
+ * Which findings each scenario must raise, and so which it must stay quiet
+ * about, is pinned in `tests/lib/dashboard/scenario-matrix.test.ts`.
  *
  * These are deliberately *not* presets. A preset is a starting point you edit
  * to match the session in front of you, and the Build screen keeps a short

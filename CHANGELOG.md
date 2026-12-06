@@ -8,7 +8,7 @@ Each version's section here becomes the top of its GitHub Release notes (`.githu
 
 ### Changed
 
-- **Captures up to 300 MB** (was 100 MB). Measured on four synthetic shapes at 300 MB, every screen opens, the SQL console included, with the heap under 3 GB once garbage is collected and no task over a second; see the Performance section and `docs/design.md` §3.1.
+- **Captures up to 300 MB** (was 100 MB). Measured on four synthetic shapes at 300 MB, every screen opens, the SQL console included, with the heap under 3 GB once garbage is collected and no task over a second; see the Performance section of the README.
 - On a capture with more than 50,000 routes, **Routes** first lists them in capture order, with *sorting...* beside the count, until they are sorted.
 - **DuckDB is loaded only for the SQL console.** It is no longer started at page load or filled in the background; the capture is inserted when the SQL console opens. Every other screen, filtering included, works without it.
 - **Filtering always runs in memory.** On captures over 20,000 packets it waits for typing to pause and runs in slices, so typing never freezes.
