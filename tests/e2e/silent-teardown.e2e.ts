@@ -5,7 +5,7 @@ import { explainedTeardownCapture, showFindings, loadCapture, openMessagesAfterL
  * A session that went down with nothing at the BGP layer recording it.
  *
  * The evidence was always in the capture — an `[AR]` and an `[F]` under All
- * Packets — and the complaint in `troubleshooting-scenarios.md` S11 was never
+ * Packets — and the complaint about scenario S11 was never
  * that the reset is unfindable, only that nothing pointed at it. So half of
  * what these tests check is that the row exists, and the other half is that its
  * `View →` reaches the frame it names: the packet list shows BGP only until it

@@ -99,7 +99,7 @@ flowchart LR
 
 処理はすべてブラウザのタブ内で行います。デコードが終わるとすぐにパケット一覧を表示します。フィルタ式は一度だけ構文木に変換し、メモリ上で評価します。大きなキャプチャでは小分けに実行します。DuckDB は SQL Console を開いたときにだけ起動してキャプチャを投入するため、それ以外の画面は DuckDB なしで使えます。
 
-読み込みの流れ、デコードの階層、状態遷移、フィルタの評価、DuckDB のテーブル、Findings の算出、画面構成、Capture Builder、CI の図は **[docs/architecture.ja.md](docs/architecture.ja.md)** にまとめています。
+以前 `docs/` にあったアーキテクチャ図と設計文書は、それを読ませても変更の質が上がらないことを評価で確認したため削除しました。そこに書かれていた規則は lint とテストに移しています。旧版は [b3ef274/docs](https://github.com/shmuto/bgpshark/tree/b3ef274/docs) で読めます。
 
 | パス | 役割 |
 |------|------|
@@ -115,14 +115,10 @@ flowchart LR
 | `src/hooks/` | 解析・フィルタ・テーマ・分割ペイン・列設定などの React フック |
 | `src/i18n/` | UI 文言と NOTIFICATION の日本語ヒント |
 | `testlab/` | ContainerLab トポロジ、障害シナリオ生成（`scenarios.ts`）、単発キャプチャ CLI（`pcap.ts`）、大容量ベンチマーク、スクリーンショット・OG 画像生成 |
-| `docs/` | アーキテクチャ図、技術設計書、DuckDB の設計判断記録、トラブルシューティングシナリオ評価 |
+| `docs/images/` | この README で使う画像 |
 
 ## ドキュメントとテストラボ
 
-- [docs/architecture.ja.md](docs/architecture.ja.md) — アーキテクチャ図: モジュール構成、読み込みの流れ、フィルタ、Findings、CI
-- [docs/design.md](docs/design.md) — 要件定義、アラート仕様、技術設計書（英語）
-- [docs/troubleshooting-scenarios.md](docs/troubleshooting-scenarios.md) — 14 の BGP 障害シナリオと対応状況マップ（英語）
-- [docs/design-duckdb-wasm.md](docs/design-duckdb-wasm.md) — DuckDB WASM 採用の経緯と設計判断（英語）
 - [testlab/README.md](testlab/README.md) — ContainerLab トポロジ、合成シナリオ生成、マニュアル用スクリーンショット生成手順（英語）
 
 ## デプロイ

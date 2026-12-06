@@ -1,6 +1,6 @@
 /**
  * Which alert rules each troubleshooting capture must raise, and so — by
- * omission — which it must stay quiet about. The captures are the 14 fault
+ * omission — which it must stay quiet about. The captures are the fault
  * reproductions in `testlab/scenarios.ts`; each row is exact, so a rule that
  * starts firing where it should not (a false positive) fails here just as a
  * rule that stops firing does.

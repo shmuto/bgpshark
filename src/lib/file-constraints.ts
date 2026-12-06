@@ -28,7 +28,7 @@ import { getMessages, type Locale } from '../i18n/locale'
  *
  * The ceiling was 100MB while 300MB of that first shape needed 3.5GB, and
  * the findings and the Routes screen held the page for up to three seconds
- * at a time; see docs/design.md §3.1 for what changed.
+ * at a time.
  */
 export const MAX_FILE_SIZE = 300 * 1024 * 1024
 

@@ -517,7 +517,7 @@ describe('EVPN routes on the route history', () => {
 /**
  * The attributes a best-path argument is actually settled with.
  *
- * S4 in `troubleshooting-scenarios.md` is "traffic for this prefix leaves by the
+ * Scenario S4 is "traffic for this prefix leaves by the
  * wrong upstream", and AS_PATH plus NEXT_HOP answer it only when the paths
  * differ in length — which is the easy case and not the one anyone opens a
  * capture for. The rest of the tie-breakers travel with each announcement so

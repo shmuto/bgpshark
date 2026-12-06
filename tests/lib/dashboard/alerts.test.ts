@@ -478,8 +478,8 @@ describe('sessions that never got going', () => {
 /**
  * A session that went down with nothing at the BGP layer recording it.
  *
- * The decisions being pinned here are the three that `design.md` §2.1.14 argues
- * for from the corpus, each of which has a capture that punishes getting it
+ * The decisions being pinned here are the three the scenario corpus argues
+ * for, each of which has a capture that punishes getting it
  * wrong: both RST and FIN count, a connection is delimited by its SYN rather
  * than by the four-tuple, and a teardown a NOTIFICATION already explains is not
  * this rule's business.
