@@ -43,15 +43,21 @@ const KEEPALIVE_MESSAGE: BgpMessage = { type: 'KEEPALIVE' }
  * never gets attached to a frame index earlier than a frame it depends on, and
  * every BgpPacket entry corresponds 1:1 to an actual captured frame.
  *
- * Defensive cap: whatever a segment doesn't resolve into a complete message -
- * a message genuinely still waiting on more bytes, or a run of bytes that
- * failed marker/length validation - is kept as the flow's leftover buffer, in
- * case a later segment lets it resync. A well-formed pending message can never
- * need more than BGP_MAX_MESSAGE_LENGTH bytes, so if the leftover for a flow
- * ever grows beyond that (e.g. a run of retransmitted/duplicated segments that
- * keeps failing validation and just keeps getting appended to), the flow is
- * considered desynced: we drop the buffer and emit a warning instead of
- * retaining it and growing unbounded.
+ * Resynchronisation: a flow whose bytes do not start with a BGP header — a
+ * capture started in the middle of a message, or a segment the capture lost —
+ * is scanned forward for the next plausible header (see `findNextHeader`) and
+ * parsing resumes there. Waiting for a segment that happens to start on a
+ * message boundary instead loses everything in between, and during a table
+ * transfer, where messages are packed back to back, that boundary may never
+ * come. The skipped bytes are reported once per flow, not once per packet.
+ *
+ * Defensive cap: what a segment leaves unresolved — a message still waiting on
+ * more bytes, or the last few bytes of a run being skipped, which may be the
+ * start of a header — is kept as the flow's leftover buffer. A well-formed
+ * pending message can never need more than BGP_MAX_MESSAGE_LENGTH bytes, so if
+ * the leftover for a flow ever grows beyond that, the flow is considered
+ * desynced: we drop the buffer and emit a warning instead of retaining it and
+ * growing unbounded.
  */
 
 /**
@@ -138,6 +144,9 @@ function createBgpDecoder() {
   const packets: BgpPacket[] = []
   const warnings: string[] = []
   const flowBuffers = new Map<string, Uint8Array>()
+  // Flows currently being skipped through to the next BGP header, and how many
+  // bytes have been skipped so far; absent while the flow is in sync.
+  const flowSkipped = new Map<string, number>()
   // What each session negotiated in its OPENs. Packets are walked in capture
   // order, so by the time UPDATEs arrive the OPENs that govern how to read
   // them have already been seen.
@@ -183,7 +192,8 @@ function createBgpDecoder() {
         leftover && leftover.length > 0 ? concatBytes(leftover, raw.tcpPayload) : raw.tcpPayload
 
       const decoding = lastDecoding ?? (lastDecoding = sessions.decodingFor(lastFrom, lastTo))
-      const { messages, remainder, sawOpen } = parseBgpMessages(
+      const skippedBefore = flowSkipped.size > 0 ? flowSkipped.get(lastFlowKey) ?? null : null
+      const { messages, remainder, sawOpen, skipped } = parseBgpMessages(
         payload,
         packetWarnings,
         i + 1,
@@ -191,9 +201,12 @@ function createBgpDecoder() {
         lastFrom,
         lastTo,
         decoding,
-        shared
+        shared,
+        skippedBefore
       )
       if (sawOpen) lastDecoding = null
+      if (skipped !== null) flowSkipped.set(lastFlowKey, skipped)
+      else if (skippedBefore !== null) flowSkipped.delete(lastFlowKey)
 
       if (remainder.length > BGP_MAX_MESSAGE_LENGTH) {
         packetWarnings.push(
@@ -235,6 +248,11 @@ function createBgpDecoder() {
   function finish(): BgpParseResult {
     // Flag any flow that still has an incomplete message buffered once the
     // capture ends, rather than silently discarding it.
+    for (const [key, skipped] of flowSkipped) {
+      warnings.push(
+        `Flow ${key}: capture ended after skipping ${skipped} byte(s) without finding another BGP header.`
+      )
+    }
     for (const [key, remainder] of flowBuffers) {
       if (remainder.length > 0) {
         warnings.push(
@@ -258,6 +276,50 @@ interface BgpMessagesResult {
   messages: BgpMessage[]
   remainder: Uint8Array
   sawOpen: boolean
+  /** Bytes skipped so far looking for a header, or null when the flow is in sync. */
+  skipped: number | null
+}
+
+/** Smallest valid length per message type (RFC 4271 §4, RFC 2918 §3). */
+const MIN_LENGTH_BY_TYPE: ReadonlyArray<number> = [
+  0, // unused
+  29, // OPEN
+  23, // UPDATE
+  21, // NOTIFICATION
+  19, // KEEPALIVE
+  23, // ROUTE-REFRESH
+]
+
+function markerAt(bytes: Uint8Array, at: number): boolean {
+  for (let k = 0; k < 16; k++) if (bytes[at + k] !== 0xff) return false
+  return true
+}
+
+/**
+ * Could a BGP message start at `at`? Stricter than the check a flow in sync
+ * gets, because here the bytes are someone else's payload and sixteen 0xFF in
+ * a row is not impossible: the type has to be one this parser reads, the
+ * length valid for it, and — when the buffer reaches that far — the message
+ * has to end where another header begins.
+ */
+function isPlausibleHeader(bytes: Uint8Array, at: number): boolean {
+  if (at + BGP_HEADER_LENGTH > bytes.length || !markerAt(bytes, at)) return false
+  const length = (bytes[at + 16] << 8) | bytes[at + 17]
+  const type = bytes[at + 18]
+  if (type < BgpMessageType.OPEN || type > BgpMessageType.ROUTE_REFRESH) return false
+  if (length < MIN_LENGTH_BY_TYPE[type] || length > BGP_MAX_MESSAGE_LENGTH) return false
+  if (type === BgpMessageType.KEEPALIVE && length !== BGP_HEADER_LENGTH) return false
+  const end = at + length
+  return end + 16 > bytes.length || markerAt(bytes, end)
+}
+
+/** The offset of the first plausible header at or after `from`, or -1. */
+function findNextHeader(bytes: Uint8Array, from: number): number {
+  const last = bytes.length - BGP_HEADER_LENGTH
+  for (let at = from; at <= last; at++) {
+    if (bytes[at] === 0xff && isPlausibleHeader(bytes, at)) return at
+  }
+  return -1
 }
 
 function parseBgpMessages(
@@ -268,38 +330,55 @@ function parseBgpMessages(
   from: string,
   to: string,
   initialDecoding: UpdateDecoding,
-  shared: SharedDecodedValues
+  shared: SharedDecodedValues,
+  skippedBefore: number | null = null
 ): BgpMessagesResult {
   const messages: BgpMessage[] = []
   const reader = new BinaryReader(payload, false) // BGP uses network byte order (big-endian)
   let decoding = initialDecoding
   let sawOpen = false
+  let skipped = skippedBefore
 
   while (reader.remaining() >= BGP_HEADER_LENGTH) {
     const startOffset = reader.offset
 
     // Validate marker (16 bytes of 0xFF) without allocating a view.
-    if (!reader.hasBgpMarker()) {
-      // Could be a genuinely corrupt stream, or a flow whose alignment we've
-      // lost (e.g. a missed segment). Either way we can't safely resume
-      // parsing from here in this call; the unparsed tail (from startOffset
-      // onward) is left for the caller to decide whether to keep buffering
-      // (bounded by the per-flow cap) or give up on.
-      warnings.push(
-        `Packet ${packetIndex}: Invalid BGP marker at offset ${startOffset}. ` +
-          `Possible TCP segment fragmentation or corrupt data.`
-      )
-      break
+    const hasMarker = reader.hasBgpMarker()
+    const length = hasMarker ? reader.peekUint16At(16) : 0
+    const inSync =
+      skipped === null
+        ? hasMarker && length >= BGP_MIN_MESSAGE_LENGTH && length <= BGP_MAX_MESSAGE_LENGTH
+        : isPlausibleHeader(payload, startOffset)
+
+    if (!inSync) {
+      // A corrupt stream, a lost segment, or a capture that began in the
+      // middle of a message. Skip ahead to the next thing that looks like a
+      // header rather than giving up on the flow until a segment happens to
+      // start on a message boundary.
+      if (skipped === null) {
+        warnings.push(
+          (hasMarker
+            ? `Packet ${packetIndex}: Invalid BGP message length ${length} at offset ${startOffset}`
+            : `Packet ${packetIndex}: Invalid BGP marker at offset ${startOffset}`) +
+            '. The capture may have started mid-message or lost a segment; skipping to the next BGP header.'
+        )
+        skipped = 0
+      }
+      const next = findNextHeader(payload, startOffset + 1)
+      // Not found: keep the last bytes, which may be the start of a header
+      // whose rest is in the next segment.
+      const resumeAt = next >= 0 ? next : Math.max(startOffset + 1, payload.length - (BGP_HEADER_LENGTH - 1))
+      skipped += resumeAt - startOffset
+      reader.seek(resumeAt)
+      if (next < 0) break
+      continue
     }
 
-    // Peek at length to check if we have complete message
-    const length = reader.peekUint16At(16)
-
-    if (length < BGP_MIN_MESSAGE_LENGTH || length > BGP_MAX_MESSAGE_LENGTH) {
+    if (skipped !== null) {
       warnings.push(
-        `Packet ${packetIndex}: Invalid BGP message length ${length} at offset ${startOffset}`
+        `Packet ${packetIndex}: Resynchronised on a BGP header at offset ${startOffset} after skipping ${skipped} byte(s).`
       )
-      break
+      skipped = null
     }
 
     if (reader.remaining() < length) {
@@ -349,7 +428,7 @@ function parseBgpMessages(
   // how large this is allowed to grow across segments of the same flow.
   const remainder = reader.offset === payload.length ? EMPTY_BYTES : payload.slice(reader.offset)
 
-  return { messages: fitted(messages), remainder, sawOpen }
+  return { messages: fitted(messages), remainder, sawOpen, skipped }
 }
 
 /**

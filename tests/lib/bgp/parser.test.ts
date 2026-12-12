@@ -471,10 +471,8 @@ describe('parseBgpFromPackets', () => {
     test('does not grow the buffer unboundedly for a desynced/garbage flow', () => {
       // Bytes that never form a valid BGP marker (e.g. a permanently
       // misaligned stream, or garbage from retransmitted/duplicated
-      // segments). Each segment fails marker validation, so it's held as the
-      // flow's leftover buffer in case a later segment lets it resync - but
-      // since resync never happens here, that buffer keeps being appended to
-      // and would grow without bound if not capped.
+      // segments). Each segment is skipped through looking for a header, and
+      // only the few bytes that could be the start of one are carried over.
       const garbageSegment = new Uint8Array(500).fill(0xab)
 
       const packets: RawPacket[] = []
@@ -487,9 +485,12 @@ describe('parseBgpFromPackets', () => {
       // No message ever completes.
       expect(result.packets).toHaveLength(0)
 
-      // The buffer must have been capped/discarded well before reaching
-      // 10 * 500 = 5000 bytes; a desync warning must be emitted.
-      expect(result.warnings.some((w) => w.includes('desynced'))).toBe(true)
+      // One warning when the skipping starts, not one per packet, and one at
+      // the end saying it never found a header.
+      expect(result.warnings.filter((w) => w.includes('Invalid BGP marker'))).toHaveLength(1)
+      expect(result.warnings.some((w) => /skipping \d+ byte\(s\) without finding/.test(w))).toBe(true)
+      const leftover = result.warnings.find((w) => w.includes('incomplete byte'))
+      expect(Number(leftover?.match(/with (\d+) incomplete/)?.[1] ?? 0)).toBeLessThan(19)
     })
 
     test('warns when a flow ends with an incomplete message still buffered', () => {
@@ -543,5 +544,95 @@ describe('parseBgpFromPackets', () => {
       expect(result.packets[0].dstPort).toBe(54321)
       expect(result.packets[0].timestamp).toEqual(new Date('2024-06-15T12:30:00Z'))
     })
+  })
+})
+
+describe('a flow that does not start on a message boundary', () => {
+  // A capture started in the middle of a session, or one that lost a segment,
+  // hands the parser bytes from the middle of a message. During a table
+  // transfer messages are packed back to back, so waiting for a segment that
+  // starts on a boundary can lose everything that follows.
+  function update(i: number): Uint8Array {
+    // ORIGIN IGP, AS_PATH [65001] (4-byte), NEXT_HOP 10.0.0.1, NLRI 10.i.0.0/24 and 10.i.1.0/24
+    const attrs = [0x40, 1, 1, 0, 0x40, 2, 6, 2, 1, 0, 0, 0xfd, 0xe9, 0x40, 3, 4, 10, 0, 0, 1]
+    return createBgpMessage(2, [0, 0, 0, attrs.length, ...attrs, 24, 10, i, 0, 24, 10, i, 1])
+  }
+
+  function stream(count: number): Uint8Array {
+    const messages = Array.from({ length: count }, (_, i) => update(i))
+    const out = new Uint8Array(messages.reduce((n, m) => n + m.length, 0))
+    let at = 0
+    for (const m of messages) {
+      out.set(m, at)
+      at += m.length
+    }
+    return out
+  }
+
+  /** `bytes` cut into segments of `size`, none of which lines up with a message. */
+  function segments(bytes: Uint8Array, size: number): RawPacket[] {
+    const packets: RawPacket[] = []
+    for (let at = 0, f = 1; at < bytes.length; at += size, f++) {
+      packets.push(createRawPacket(bytes.slice(at, at + size), f))
+    }
+    return packets
+  }
+
+  function prefixesOf(result: ReturnType<typeof parseBgpFromPackets>): string[] {
+    return result.packets.flatMap((p) =>
+      p.messages.flatMap((m) => (m.type === 'UPDATE' ? (m as BgpUpdateMessage).nlri.map((n) => n.prefix) : []))
+    )
+  }
+
+  test('resumes at the next header instead of losing the rest of the stream', () => {
+    const bytes = stream(100)
+    const messageLength = update(0).length
+    // Start 10 bytes into the 4th message and cut segments at an odd size.
+    const start = messageLength * 3 + 10
+    const result = parseBgpFromPackets(segments(bytes.slice(start), 333))
+
+    const prefixes = prefixesOf(result)
+    expect(prefixes).toHaveLength((100 - 4) * 2)
+    expect(prefixes[0]).toBe('10.4.0.0')
+    expect(prefixes.at(-1)).toBe('10.99.1.0')
+
+    expect(result.warnings.filter((w) => w.includes('Invalid BGP marker'))).toHaveLength(1)
+    expect(result.warnings.some((w) => w.includes(`after skipping ${messageLength - 10} byte(s)`))).toBe(true)
+  })
+
+  test('resumes across segments when the next header is not in the first one', () => {
+    const bytes = stream(20)
+    const messageLength = update(0).length
+    // The first segment holds only the middle of a message; the header that
+    // follows straddles the segment boundary.
+    const tail = bytes.slice(5)
+    const first = tail.slice(0, messageLength - 5 + 8)
+    const rest = tail.slice(first.length)
+    const result = parseBgpFromPackets([createRawPacket(first, 1), ...segments(rest, 100).map((p, i) => ({ ...p, frameIndex: i + 2 }))])
+
+    expect(prefixesOf(result)).toHaveLength(19 * 2)
+    expect(result.warnings.some((w) => w.includes('Resynchronised'))).toBe(true)
+  })
+
+  test('does not take sixteen 0xFF bytes inside a message for a header', () => {
+    // A run of 0xFF followed by a length and type that cannot be a message,
+    // then a real KEEPALIVE.
+    const fake = [...new Array(16).fill(0xff), 0x00, 0x13, 0x02] // UPDATE of length 19: too short
+    const keepalive = createBgpMessage(4, [])
+    const payload = new Uint8Array([1, 2, 3, ...fake, ...keepalive])
+    const result = parseBgpFromPackets([createRawPacket(payload)])
+
+    expect(result.packets).toHaveLength(1)
+    expect(result.packets[0].messages.map((m) => m.type)).toEqual(['KEEPALIVE'])
+  })
+
+  test('skips a message whose length is out of range and reads the next one', () => {
+    const bad = createBgpMessage(4, [])
+    bad[16] = 0xff // length 0xff13, past the 4096 maximum
+    const payload = new Uint8Array([...bad, ...createBgpMessage(4, [])])
+    const result = parseBgpFromPackets([createRawPacket(payload)])
+
+    expect(result.packets[0].messages.map((m) => m.type)).toEqual(['KEEPALIVE'])
+    expect(result.warnings[0]).toContain('Invalid BGP message length')
   })
 })
