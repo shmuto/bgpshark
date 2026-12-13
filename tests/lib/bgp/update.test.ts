@@ -1,7 +1,9 @@
 import { describe, expect, test } from 'bun:test'
 import { parseUpdateMessage } from '../../../src/lib/bgp/update'
+import { parseBgpFromPackets } from '../../../src/lib/bgp/parser'
+import type { RawPacket } from '../../../src/lib/pcap/types'
 import { afiSafiKey, type UpdateDecoding } from '../../../src/lib/bgp/session'
-import type { AsPathAttribute } from '../../../src/lib/bgp/types'
+import type { AsPathAttribute, BgpUpdateMessage } from '../../../src/lib/bgp/types'
 
 const attr = (flags: number, type: number, value: number[]) => [flags, type, value.length, ...value]
 const seg = (type: number, asns: number[], size: 2 | 4) => [
@@ -137,10 +139,11 @@ describe('Path Identifiers when the OPENs were never captured', () => {
     expect(warnings.join(' ')).toContain('default routes')
   })
 
-  test('a block that fits both ways with nothing to choose by says the answer is a guess', () => {
-    // A large Path Identifier has no zero bytes to give it away. Both readings
-    // consume the block and neither invents a default route, so the plain one
-    // is shown — but as a reading, not as fact.
+  test('bits set past a prefix length in the plain reading point to ADD-PATH', () => {
+    // A large Path Identifier has no zero bytes to give it away, and both
+    // readings consume the block. Read plain, 0x02 as a /1 and 0x04 as a /3
+    // have bits past their length, which a router does not send; read with
+    // Path Identifiers every prefix is clean. Wireshark uses the same tell.
     const warnings: string[] = []
     const msg = parseUpdateMessage(
       update([...ORIGIN, ...NEXT_HOP], [1, 2, 3, 4, 24, 10, 1, 1]),
@@ -148,11 +151,21 @@ describe('Path Identifiers when the OPENs were never captured', () => {
       undecided
     )
 
-    expect(msg.nlri.map((p) => `${p.prefix}/${p.length}`)).toEqual([
-      '2.0.0.0/1',
-      '4.0.0.0/3',
-      '10.1.1.0/24',
-    ])
+    expect(msg.nlri).toEqual([{ prefix: '10.1.1.0', length: 24, pathId: 0x01020304 }])
+    expect(warnings.join(' ')).toContain('bits set past their length')
+  })
+
+  test('a block that fits both ways with nothing to choose by says the answer is a guess', () => {
+    // Two plain /24s are four bytes each, and so is a Path Identifier: the
+    // same eight bytes are also one /24 behind the identifier 0x180a0101.
+    const warnings: string[] = []
+    const msg = parseUpdateMessage(
+      update([...ORIGIN, ...NEXT_HOP], [24, 10, 1, 1, 24, 10, 1, 2]),
+      warnings,
+      undecided
+    )
+
+    expect(msg.nlri.map((p) => `${p.prefix}/${p.length}`)).toEqual(['10.1.1.0/24', '10.1.2.0/24'])
     expect(warnings.join(' ')).toContain('may be wrong')
   })
 
@@ -383,5 +396,61 @@ describe('malformed community attribute lengths', () => {
     expect(lcomm?.parsed).toBeUndefined()
     expect(Array.from(lcomm?.rawValue ?? [])).toEqual(bad)
     expect(warnings.some((w) => w.includes('LARGE_COMMUNITIES'))).toBe(true)
+  })
+})
+
+describe('remembering what earlier NLRI showed when the OPENs were never captured', () => {
+  // Through the whole decoder, which keeps one memory per direction.
+  function packet(nlri: number[], frameIndex: number, srcPort = 51000): RawPacket {
+    const body = update([...ORIGIN, ...NEXT_HOP], nlri)
+    const message = new Uint8Array([...new Array(16).fill(0xff), 0, 19 + body.length, 2, ...body])
+    return {
+      frameIndex,
+      timestamp: new Date(0),
+      capturedLength: message.length,
+      originalLength: message.length,
+      srcIp: '10.0.0.1',
+      dstIp: '10.0.0.2',
+      srcPort,
+      dstPort: 179,
+      tcpPayload: message,
+      tcpFlags: { fin: false, syn: false, rst: false, psh: true, ack: true, urg: false },
+    }
+  }
+  const TWO_24S = [24, 10, 1, 1, 24, 10, 1, 2] // plain, or one /24 behind identifier 0x180a0101
+  const THREE_24S = [24, 10, 1, 1, 24, 10, 1, 2, 24, 10, 1, 3] // plain only
+
+  function prefixes(result: ReturnType<typeof parseBgpFromPackets>): string[][] {
+    return result.packets.map((p) => (p.messages[0] as BgpUpdateMessage).nlri.map((n) => `${n.prefix}/${n.length}${n.pathId === undefined ? '' : `#${n.pathId}`}`))
+  }
+
+  test('a block that decodes either way follows one in the same direction that decoded one way', () => {
+    const result = parseBgpFromPackets([packet(THREE_24S, 1), packet(TWO_24S, 2), packet(TWO_24S, 3)])
+
+    expect(prefixes(result)[1]).toEqual(['10.1.1.0/24', '10.1.2.0/24'])
+    expect(result.warnings).toEqual([])
+  })
+
+  test('an ADD-PATH session is announced once, not on every UPDATE', () => {
+    const tagged = [0, 0, 0, 1, 32, 10, 1, 1, 1, 0, 0, 0, 2, 32, 10, 1, 1, 2]
+    // Ambiguous on its own: identifier 0x180a0101 then 10.1.2.0/24, or two plain /24s.
+    const result = parseBgpFromPackets([packet(tagged, 1), packet(tagged, 2), packet(TWO_24S, 3)])
+
+    expect(prefixes(result)[2]).toEqual(['10.1.2.0/24#403308801'])
+    expect(result.warnings.filter((w) => w.includes('only decodes as ADD-PATH'))).toHaveLength(1)
+  })
+
+  test('the memory is per direction: another session still has to show its own', () => {
+    const result = parseBgpFromPackets([packet(THREE_24S, 1), packet(TWO_24S, 2, 52000)])
+
+    expect(result.warnings.join(' ')).toContain('may be wrong')
+  })
+
+  test('a block that contradicts the memory says so', () => {
+    const tagged = [0, 0, 0, 1, 32, 10, 1, 1, 1]
+    const result = parseBgpFromPackets([packet(tagged, 1), packet(THREE_24S, 2)])
+
+    expect(prefixes(result)[1]).toHaveLength(3)
+    expect(result.warnings.join(' ')).toContain('although earlier NLRI in this direction only decoded with them')
   })
 })
