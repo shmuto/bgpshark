@@ -72,7 +72,7 @@ export function parseUpdateMessageReader(
 ): BgpUpdateMessage {
   // The classic fields carry IPv4 unicast only; anything else travels in
   // MP_REACH/MP_UNREACH, which name their own address family.
-  const addPath = negotiatedAddPath(decoding, 1, 1)
+  const addPath = addPathFor(decoding, 1, 1)
 
   // Withdrawn Routes Length (2 bytes)
   const withdrawnRoutesLength = reader.readUint16()
@@ -188,11 +188,11 @@ function parsePrefixes(
   length: number,
   warnings: string[],
   afi = 1,
-  negotiatedAddPath: boolean | null = null,
+  addPathInfo: AddPathInfo = UNKNOWN_ADD_PATH,
   shared?: SharedDecodedValues
 ): BgpPrefix[] {
   if (length === 0) return NO_PREFIXES
-  const addPath = resolveAddPath(reader, length, warnings, afi, negotiatedAddPath)
+  const addPath = resolveAddPath(reader, length, warnings, afi, addPathInfo)
   const prefixes: BgpPrefix[] = []
   const endPos = reader.getPosition() + length
   const limit = maxPrefixLength(afi)
@@ -317,16 +317,24 @@ function sharedPrefix(shared: SharedDecodedValues, afi: number, octets: Uint8Arr
   return shared.otherPrefixes.get(key) ?? shared.otherPrefixes.set(key, decodePrefix(afi, octets, prefixLength, undefined))
 }
 
-/**
- * What the two OPENs said about ADD-PATH for one family, or null when they were
- * not both captured.
- */
-function negotiatedAddPath(
-  decoding: UpdateDecoding,
-  afi: number,
-  safi: number
-): boolean | null {
-  return decoding.addPath === null ? null : decoding.addPath.has(afiSafiKey(afi, safi))
+/** What is known about ADD-PATH for one family of one direction of a session. */
+interface AddPathInfo {
+  /** What the two OPENs said, or null when they were not both captured. */
+  negotiated: boolean | null
+  /** Where the structural answer for this family is remembered, when there is somewhere. */
+  inferred?: Map<string, boolean>
+  key: string
+}
+
+const UNKNOWN_ADD_PATH: AddPathInfo = { negotiated: null, key: '1/1' }
+
+function addPathFor(decoding: UpdateDecoding, afi: number, safi: number): AddPathInfo {
+  const key = afiSafiKey(afi, safi)
+  return {
+    negotiated: decoding.addPath === null ? null : decoding.addPath.has(key),
+    inferred: decoding.inferredAddPath,
+    key,
+  }
 }
 
 /**
@@ -340,24 +348,31 @@ function prefixesFit(
   block: Uint8Array,
   afi: number,
   addPath: boolean
-): { fits: boolean; defaultRoutes: number } {
+): { fits: boolean; defaultRoutes: number; hostBits: number } {
   const limit = maxPrefixLength(afi)
   let offset = 0
   let defaultRoutes = 0
+  // Prefixes with bits set past their length. RFC 4271 calls those bits
+  // irrelevant, so this is not grounds to reject a reading, only to prefer the
+  // other one (Wireshark's detect_add_path_prefix46 uses the same tell).
+  let hostBits = 0
 
   while (offset < block.length) {
     if (addPath) {
-      if (offset + 4 > block.length) return { fits: false, defaultRoutes }
+      if (offset + 4 > block.length) return { fits: false, defaultRoutes, hostBits }
       offset += 4
     }
-    if (offset >= block.length) return { fits: false, defaultRoutes }
+    if (offset >= block.length) return { fits: false, defaultRoutes, hostBits }
     const prefixLength = block[offset]
-    if (prefixLength > limit) return { fits: false, defaultRoutes }
+    if (prefixLength > limit) return { fits: false, defaultRoutes, hostBits }
     if (prefixLength === 0) defaultRoutes++
     offset += 1 + Math.ceil(prefixLength / 8)
+    if (prefixLength % 8 !== 0 && offset <= block.length && (block[offset - 1] & (0xff >> (prefixLength % 8))) !== 0) {
+      hostBits++
+    }
   }
 
-  return { fits: offset === block.length, defaultRoutes }
+  return { fits: offset === block.length, defaultRoutes, hostBits }
 }
 
 /**
@@ -380,9 +395,9 @@ function resolveAddPath(
   length: number,
   warnings: string[],
   afi: number,
-  negotiated: boolean | null
+  info: AddPathInfo
 ): boolean {
-  if (negotiated !== null) return negotiated
+  if (info.negotiated !== null) return info.negotiated
   // A block that claims more bytes than are there is already broken; the read
   // loop reports that, and guessing at its framing first would only add noise.
   if (length === 0 || !reader.hasBytes(length)) return false
@@ -390,24 +405,51 @@ function resolveAddPath(
   const block = reader.peek(length)
   const plain = prefixesFit(block, afi, false)
   const tagged = prefixesFit(block, afi, true)
+  const remembered = info.inferred?.get(info.key)
 
-  if (plain.fits && !tagged.fits) return false
+  if (plain.fits && !tagged.fits) {
+    if (remembered === true) {
+      warnings.push(
+        'This NLRI only decodes without ADD-PATH Path Identifiers, although earlier NLRI in this ' +
+          'direction only decoded with them, and no OPEN was captured for the session'
+      )
+    }
+    info.inferred?.set(info.key, false)
+    return false
+  }
   if (tagged.fits && !plain.fits) {
-    warnings.push(
-      'This NLRI only decodes as ADD-PATH, and no OPEN was captured for the session — ' +
-        'reading it with Path Identifiers'
-    )
+    // Said once per direction and family, not on every UPDATE of a session
+    // that is plainly using ADD-PATH.
+    if (remembered !== true) {
+      warnings.push(
+        'This NLRI only decodes as ADD-PATH, and no OPEN was captured for the session — ' +
+          'reading it, and NLRI in this direction that decodes either way, with Path Identifiers'
+      )
+    }
+    info.inferred?.set(info.key, true)
     return true
   }
   if (!plain.fits && !tagged.fits) return false
 
-  // Both readings consume the block. Prefer the one that does not invent
-  // default routes; failing that, say the answer is a guess.
+  // Both readings consume the block. An earlier block that fitted only one way
+  // has already answered for this direction.
+  if (remembered !== undefined) return remembered
+
+  // Otherwise prefer the reading that does not invent default routes or set
+  // bits past a prefix's length; failing that, say the answer is a guess.
   if (plain.defaultRoutes > 1 && tagged.defaultRoutes === 0) {
     warnings.push(
       `This NLRI decodes either way and no OPEN was captured for the session. Read as plain ` +
         `NLRI it yields ${plain.defaultRoutes} default routes, which a real UPDATE does not ` +
         `carry, so it is being read as ADD-PATH instead`
+    )
+    return true
+  }
+  if (plain.hostBits > 0 && tagged.hostBits === 0 && tagged.defaultRoutes === 0) {
+    warnings.push(
+      `This NLRI decodes either way and no OPEN was captured for the session. Read as plain ` +
+        `NLRI, ${plain.hostBits} prefix(es) have bits set past their length, which the ADD-PATH ` +
+        `reading does not, so it is being read as ADD-PATH instead`
     )
     return true
   }
@@ -772,7 +814,7 @@ function parseMpReachNlri(
   const nlri: BgpPrefix[] =
     safi === SAFI_EVPN
       ? parseEvpnPrefixes(reader, reader.remaining(), warnings, shared)
-      : parsePrefixes(reader, reader.remaining(), warnings, afi, negotiatedAddPath(decoding, afi, safi), shared)
+      : parsePrefixes(reader, reader.remaining(), warnings, afi, addPathFor(decoding, afi, safi), shared)
 
   return {
     type: 'MP_REACH_NLRI',
@@ -798,7 +840,7 @@ function parseMpUnreachNlri(
   const withdrawnRoutes =
     safi === SAFI_EVPN
       ? parseEvpnPrefixes(reader, reader.remaining(), warnings, shared)
-      : parsePrefixes(reader, reader.remaining(), warnings, afi, negotiatedAddPath(decoding, afi, safi), shared)
+      : parsePrefixes(reader, reader.remaining(), warnings, afi, addPathFor(decoding, afi, safi), shared)
 
   return {
     type: 'MP_UNREACH_NLRI',

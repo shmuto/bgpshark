@@ -38,6 +38,17 @@ export interface UpdateDecoding {
    * up showing prefixes nobody announced.
    */
   addPath: ReadonlySet<string> | null
+  /**
+   * Only when `addPath` is null: what the structure of earlier NLRI blocks in
+   * this direction settled, per `afi/safi` — true for ADD-PATH, false for
+   * plain. Written by the UPDATE parser when a block decodes only one way, and
+   * read when a later block decodes both ways, which a run of /24s does: two
+   * plain /24s are exactly one Path Identifier and a /24.
+   *
+   * Without it every such block was reported as a guess, on sessions that had
+   * long since shown which encoding they use.
+   */
+  inferredAddPath?: Map<string, boolean>
 }
 
 export const DEFAULT_DECODING: UpdateDecoding = {
@@ -158,6 +169,12 @@ export class BgpSessionTracker {
    * that was hundreds of thousands of identical negotiations.
    */
   private decodings = new Map<string, Map<string, UpdateDecoding>>()
+  /**
+   * `from->to` → what the NLRI structure has shown about ADD-PATH in that
+   * direction. Kept apart from `decodings`, which every OPEN clears, so an
+   * OPEN on one session does not make another forget what it learned.
+   */
+  private inferredAddPath = new Map<string, Map<string, boolean>>()
 
   /** Record an OPEN seen coming *from* `from`. */
   observeOpen(from: string, open: BgpOpenMessage): void {
@@ -189,7 +206,15 @@ export class BgpSessionTracker {
   private negotiate(from: string, to: string): UpdateDecoding {
     const sender = this.advertised.get(from)
     const receiver = this.advertised.get(to)
-    if (!sender || !receiver) return DEFAULT_DECODING
+    if (!sender || !receiver) {
+      const flow = `${from}->${to}`
+      let inferred = this.inferredAddPath.get(flow)
+      if (!inferred) {
+        inferred = new Map()
+        this.inferredAddPath.set(flow, inferred)
+      }
+      return { ...DEFAULT_DECODING, inferredAddPath: inferred }
+    }
 
     // Through the same function the neighbour screen uses, so what that screen
     // says was agreed and how the NLRI on it was parsed cannot disagree.
