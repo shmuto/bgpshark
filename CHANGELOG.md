@@ -6,6 +6,8 @@ Each version's section here becomes the top of its GitHub Release notes (`.githu
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-13
+
 ### Changed
 
 - **Captures up to 300 MB** (was 100 MB). Measured on four synthetic shapes at 300 MB, every screen opens, the SQL console included, with the heap under 3 GB once garbage is collected and no task over a second; see the Performance section of the README.
@@ -78,5 +80,6 @@ The first tagged release. BGPShark is live at <https://shmuto.github.io/bgpshark
 - English and Japanese UI, light and dark themes, and restore of the last capture across reloads.
 - Strict production Content Security Policy and zero third-party requests.
 
-[Unreleased]: https://github.com/shmuto/bgpshark/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/shmuto/bgpshark/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/shmuto/bgpshark/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/shmuto/bgpshark/releases/tag/v0.1.0
